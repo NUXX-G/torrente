@@ -133,7 +133,8 @@ pub fn spawn_autosave(
                     }
                     Ok(EngineEvent::TorrentAdded { id, .. })
                     | Ok(EngineEvent::MetadataReceived { id, .. })
-                    | Ok(EngineEvent::TorrentCompleted { id, .. }) => {
+                    | Ok(EngineEvent::TorrentCompleted { id, .. })
+                    | Ok(EngineEvent::StorageMoved { id, .. }) => {
                         if let Ok(r) = engine.resume_data(id).await {
                             let st = state.clone();
                             let bytes = r.to_bytes();

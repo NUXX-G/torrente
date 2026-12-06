@@ -2760,6 +2760,7 @@ dependencies = [
  "torrente-bt",
  "torrente-i2pd",
  "torrente-sam",
+ "torrente-scan",
  "tracing",
  "url",
  "zeroize",

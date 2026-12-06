@@ -1028,8 +1028,13 @@ impl Actor {
                 self.moving = false;
                 let out = match res {
                     Ok((dir, storage)) => {
-                        self.save_dir = dir;
+                        self.save_dir = dir.clone();
                         self.storage = Some(storage);
+                        let _ = self
+                            .shared
+                            .events
+                            .send(EngineEvent::StorageMoved { id: self.id, dir });
+                        self.publish();
                         Ok(())
                     }
                     Err(e) => Err(e),

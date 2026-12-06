@@ -103,6 +103,11 @@ pub enum EngineEvent {
     TorrentRemoved {
         id: InfoHash,
     },
+    /// The data now lives under `dir` (after [`Engine::move_storage`]).
+    StorageMoved {
+        id: InfoHash,
+        dir: PathBuf,
+    },
     LimitReached {
         id: InfoHash,
         action: LimitAction,

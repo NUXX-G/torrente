@@ -280,6 +280,31 @@ impl State {
         tx.commit().map_err(db)
     }
 
+    /// Deletes every key/value record whose name starts with `prefix`. Names are hashed in
+    /// the table, so this opens each record to read its bound name.
+    pub fn delete_prefix(&self, prefix: &str) -> Result<usize, StateError> {
+        let tx = self.db.begin_write().map_err(db)?;
+        let mut n = 0;
+        {
+            let mut t = tx.open_table(KV).map_err(db)?;
+            let mut doomed = Vec::new();
+            for item in t.iter().map_err(db)? {
+                let (k, v) = item.map_err(db)?;
+                if let Ok((name, _)) = self.open_bound(v.value()) {
+                    if name.starts_with(prefix.as_bytes()) {
+                        doomed.push(k.value().to_owned());
+                    }
+                }
+            }
+            for k in doomed {
+                t.remove(k.as_str()).map_err(db)?;
+                n += 1;
+            }
+        }
+        tx.commit().map_err(db)?;
+        Ok(n)
+    }
+
     /// Deletes every record and compacts the file so freed pages holding old records are
     /// released. Pages may still survive on disk (filesystem/SSD behaviour): use [`wipe`]
     /// for a full reset, and state encryption for real protection.
