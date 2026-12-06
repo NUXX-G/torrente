@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use rand::seq::IndexedRandom;
+use rand::Rng;
 
 use crate::wire::BLOCK_SIZE;
 
@@ -155,6 +155,9 @@ pub struct PieceManager {
     partial: BTreeMap<u32, Partial>,
     /// Soft cap on simultaneously assembled pieces (write cache budget).
     max_partials: usize,
+    /// Piece buffers given back after verification/writing, reused for new pieces so a
+    /// download does not allocate (and page-fault) a fresh piece-sized buffer each time.
+    pool: Vec<Vec<u8>>,
 }
 
 impl PieceManager {
@@ -172,6 +175,7 @@ impl PieceManager {
             availability: vec![0; num_pieces as usize],
             partial: BTreeMap::new(),
             max_partials,
+            pool: Vec::new(),
         }
     }
 
@@ -326,12 +330,13 @@ impl PieceManager {
             };
             let blocks = self.block_count(i) as usize;
             let size = self.piece_size(i) as usize;
+            let data = self.buffer(size);
             self.partial.insert(
                 i,
                 Partial {
                     blocks: vec![BlockState::Free; blocks],
                     received: 0,
-                    data: vec![0; size],
+                    data,
                 },
             );
             self.take_free(i, max, &mut out);
@@ -389,29 +394,70 @@ impl PieceManager {
     }
 
     fn choose_new(&self, peer: &Bitfield, sequential: bool) -> Option<u32> {
-        let candidate = |i: &u32| {
-            peer.get(*i)
-                && self.wanted(*i)
-                && !self.partial.contains_key(i)
-                && !self.verifying.contains(i)
-        };
-        let best_prio = (0..self.num_pieces)
-            .filter(candidate)
-            .map(|i| self.priority[i as usize])
-            .max()?;
-        let in_prio = |i: &u32| candidate(i) && self.priority[*i as usize] == best_prio;
-        if sequential {
-            return (0..self.num_pieces).find(in_prio);
+        // One pass: best priority first, then (rarest first) the lowest availability, or
+        // (sequential) the lowest index. Ties between equally rare pieces are broken at
+        // random with reservoir sampling, so peers do not all start the same piece.
+        let mut rng = rand::rng();
+        let mut best: Option<(Priority, u16, u32)> = None;
+        let mut ties = 0u32;
+        for i in 0..self.num_pieces {
+            if !peer.get(i)
+                || !self.wanted(i)
+                || self.partial.contains_key(&i)
+                || self.verifying.contains(&i)
+            {
+                continue;
+            }
+            let prio = self.priority[i as usize];
+            let av = if sequential {
+                0
+            } else {
+                self.availability[i as usize]
+            };
+            match best {
+                None => {
+                    best = Some((prio, av, i));
+                    ties = 1;
+                }
+                Some((bp, ba, _)) => {
+                    if prio > bp || (prio == bp && av < ba) {
+                        best = Some((prio, av, i));
+                        ties = 1;
+                    } else if prio == bp && av == ba && !sequential {
+                        ties += 1;
+                        if rng.random_range(0..ties) == 0 {
+                            best = Some((prio, av, i));
+                        }
+                    }
+                }
+            }
         }
-        // Rarest first, random among equally rare pieces.
-        let min_av = (0..self.num_pieces)
-            .filter(in_prio)
-            .map(|i| self.availability[i as usize])
-            .min()?;
-        let rarest: Vec<u32> = (0..self.num_pieces)
-            .filter(|i| in_prio(i) && self.availability[*i as usize] == min_av)
-            .collect();
-        rarest.choose(&mut rand::rng()).copied()
+        best.map(|(_, _, i)| i)
+    }
+
+    /// A zeroed buffer of `size` bytes, from the pool when possible.
+    fn buffer(&mut self, size: usize) -> Vec<u8> {
+        match self.pool.pop() {
+            Some(mut b) => {
+                b.clear();
+                b.resize(size, 0);
+                b
+            }
+            None => vec![0; size],
+        }
+    }
+
+    /// Gives a piece buffer back for reuse (kept only up to the write-cache budget).
+    pub fn recycle(&mut self, buf: Vec<u8>) {
+        if self.pool.len() < self.max_partials.min(16)
+            && buf.capacity() as u64 >= self.piece_len.min(u32::MAX as u64)
+        {
+            self.pool.push(buf);
+        }
+    }
+
+    pub fn pooled(&self) -> usize {
+        self.pool.len()
     }
 
     /// Releases a request that will not be answered (choke, timeout, disconnect).
@@ -508,6 +554,33 @@ mod tests {
 
     fn pm(pieces: u32, piece_len: u64) -> PieceManager {
         PieceManager::new(pieces, piece_len, pieces as u64 * piece_len, 1 << 30)
+    }
+
+    #[test]
+    fn piece_buffers_are_reused() {
+        let mut m = pm(8, 32 * 1024);
+        let all = Bitfield::full(8);
+        let reqs = m.pick(&all, 2, true, &HashSet::new());
+        let block = vec![3u8; BLOCK_SIZE as usize];
+        let mut done = None;
+        for r in reqs {
+            if let BlockResult::Complete(buf) = m.on_block(r.piece, r.offset, &block) {
+                done = Some(buf);
+            }
+        }
+        let buf = done.expect("piece 0 complete");
+        let ptr = buf.as_ptr();
+        m.recycle(buf);
+        assert_eq!(m.pooled(), 1);
+        // The next piece is assembled in the same allocation, zeroed.
+        m.pick(&all, 1, true, &HashSet::new());
+        assert_eq!(m.pooled(), 0);
+        let p = m.partial.values().next().unwrap();
+        assert_eq!(p.data.as_ptr(), ptr);
+        assert!(p.data.iter().all(|&b| b == 0));
+        // Undersized buffers are not kept.
+        m.recycle(vec![0; 10]);
+        assert_eq!(m.pooled(), 0);
     }
 
     #[test]

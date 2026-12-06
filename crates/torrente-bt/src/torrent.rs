@@ -249,7 +249,8 @@ enum Internal {
     /// A finished handshake; `bool` = we opened the connection.
     Connected(PeerAddr, BoxStream, Handshake, bool),
     ConnectFailed([u8; 32], String),
-    PieceDone(u32, bool, u64),
+    /// Piece verified (and written when ok); the buffer comes back for reuse.
+    PieceDone(u32, bool, u64, Vec<u8>),
     CheckDone(Bitfield),
     CheckProgress(u32),
     Announced(usize, Result<tracker::AnnounceResponse, String>),
@@ -1002,7 +1003,12 @@ impl Actor {
                     }
                 }
             }
-            Internal::PieceDone(index, ok, len) => self.piece_done(index, ok, len),
+            Internal::PieceDone(index, ok, len, buf) => {
+                if let Some(pm) = self.pm.as_mut() {
+                    pm.recycle(buf);
+                }
+                self.piece_done(index, ok, len)
+            }
             Internal::CheckProgress(i) => {
                 if let (Some(c), Some(m)) = (self.checking.as_mut(), &self.meta) {
                     *c = (*c).max((i + 1) as f32 / m.num_pieces().max(1) as f32);
@@ -1230,9 +1236,15 @@ impl Actor {
         tokio::spawn(async move {
             let len = data.len() as u64;
             let (data, h) = hash_piece(data).await;
-            let ok = h == meta.pieces[index as usize];
-            let ok = ok && storage.write_piece(index, data).await.is_ok();
-            let _ = tx.send(Internal::PieceDone(index, ok, len));
+            let (ok, buf) = if h == meta.pieces[index as usize] {
+                match storage.write_piece(index, data).await {
+                    Ok(buf) => (true, buf),
+                    Err(_) => (false, Vec::new()),
+                }
+            } else {
+                (false, data)
+            };
+            let _ = tx.send(Internal::PieceDone(index, ok, len, buf));
         });
     }
 

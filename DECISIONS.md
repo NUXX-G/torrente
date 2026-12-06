@@ -185,3 +185,23 @@ each section.
 - **Simultaneous connections** (both peers dial at once, common with PEX/DHT): both sides keep
   the connection opened by the peer with the lower destination hash; connection ids stop the
   end of the dropped connection from removing the surviving one.
+- **i2pd SAM datagram quirks** (read from i2pd's `SAM.cpp`, confirmed live with i2pd 3.0.0):
+  raw datagrams are forwarded without any header (`HEADER=true` is ignored), and forwarded
+  repliable datagrams carry only `<destination>\n<payload>` (no FROM_PORT/TO_PORT). Sending
+  does honour FROM_PORT/TO_PORT, and receivers are registered per LISTEN_PORT. So: raw
+  payloads are accepted with or without a header; when the source port is unknown (0), the
+  DHT takes the node's query port from its secure node ID (bytes 4..6 = hash XOR port), which
+  also keeps the secure-ID check meaningful. Nodes known only by hash are looked up once
+  (naming lookup of the b32) and their destination cached (bounded).
+
+## Performance (phase 6)
+
+- **criterion benchmarks** (`cargo bench -p torrente-bt`): bencode/metainfo parsing, SHA-1
+  per piece, piece picker, wire codec. Baseline on the Windows dev box (release):
+  bencode ~9 GiB/s; metainfo 1 GB/10 files 80 µs, 10 GB/2000 files 6.7 ms; SHA-1 1.5 GiB/s;
+  wire decode of a 16 KiB block 41 ns.
+- **Piece picker in one pass** with reservoir sampling for random ties (was four passes):
+  64 blocks from 20 000 pieces 1.04 ms → 0.40 ms; full piece cycle 266 µs → 91 µs.
+- **Piece buffer pool**: buffers come back after hashing/writing and are reused for the next
+  piece (up to the write-cache budget, max 16), avoiding a fresh piece-sized allocation and
+  its page faults for every piece.
