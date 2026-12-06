@@ -591,6 +591,15 @@ impl Engine {
         self.send(id, TorrentCmd::Resume).await
     }
 
+    /// Moves a torrent's data to `dir` and keeps sharing from there.
+    pub async fn move_storage(&self, id: InfoHash, dir: PathBuf) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(id, TorrentCmd::Move(dir, tx))
+            .await
+            .map_err(|e| e.to_string())?;
+        rx.await.map_err(|_| EngineError::Closed.to_string())?
+    }
+
     pub async fn recheck(&self, id: InfoHash) -> Result<(), EngineError> {
         self.send(id, TorrentCmd::Recheck).await
     }

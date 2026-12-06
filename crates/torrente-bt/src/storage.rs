@@ -37,6 +37,29 @@ pub struct Storage {
     have: Mutex<Bitfield>,
 }
 
+/// Recursive copy (regular files and directories only: links are not followed).
+fn copy_all(src: &Path, dst: &Path) -> io::Result<()> {
+    let meta = std::fs::symlink_metadata(src)?;
+    if meta.is_dir() {
+        std::fs::create_dir_all(dst)?;
+        for e in std::fs::read_dir(src)? {
+            let e = e?;
+            copy_all(&e.path(), &dst.join(e.file_name()))?;
+        }
+    } else if meta.is_file() {
+        std::fs::copy(src, dst)?;
+    }
+    Ok(())
+}
+
+fn remove_all(p: &Path) -> io::Result<()> {
+    if std::fs::symlink_metadata(p)?.is_dir() {
+        std::fs::remove_dir_all(p)
+    } else {
+        std::fs::remove_file(p)
+    }
+}
+
 /// Largest block a peer may request.
 pub const MAX_READ: u32 = 128 * 1024;
 
@@ -282,6 +305,47 @@ impl Storage {
     /// Closes cached file handles (before moving or deleting files).
     pub fn close(&self) {
         self.handles.lock().expect("handles lock").clear();
+    }
+
+    /// Moves the torrent's files under `new_base` (rename, or copy + delete across
+    /// filesystems) and returns storage pointing there. Refuses to overwrite anything.
+    /// Blocking: call from `spawn_blocking`.
+    pub fn relocate(&self, new_base: &Path, meta: &Metainfo) -> io::Result<Storage> {
+        self.close();
+        // Top-level entries of the torrent under the old base (its folder, or its one file).
+        let mut roots: Vec<PathBuf> = Vec::new();
+        for f in &meta.files {
+            if let Some(first) = f.path.components().next() {
+                let r = PathBuf::from(first.as_os_str());
+                if !roots.contains(&r) {
+                    roots.push(r);
+                }
+            }
+        }
+        std::fs::create_dir_all(new_base)?;
+        for r in &roots {
+            let dst = safe_join(new_base, r).map_err(io_err)?;
+            if dst.exists() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{} already exists", dst.display()),
+                ));
+            }
+        }
+        for r in &roots {
+            let src = safe_join(&self.base, r).map_err(io_err)?;
+            let dst = safe_join(new_base, r).map_err(io_err)?;
+            if !src.exists() {
+                continue; // nothing downloaded there (all files skipped)
+            }
+            if std::fs::rename(&src, &dst).is_err() {
+                copy_all(&src, &dst)?;
+                remove_all(&src)?;
+            }
+        }
+        let moved = Storage::new(new_base, meta, self.preallocate)?;
+        moved.set_have(&self.have.lock().expect("have lock").clone());
+        Ok(moved)
     }
 
     /// Deletes the torrent's files and the empty directories left behind.

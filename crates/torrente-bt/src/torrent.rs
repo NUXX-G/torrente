@@ -236,6 +236,8 @@ pub enum TorrentCmd {
     Resume,
     SetQueued(bool),
     Recheck,
+    /// Move the data to another folder (peers are disconnected meanwhile).
+    Move(PathBuf, oneshot::Sender<Result<(), String>>),
     Stop(oneshot::Sender<()>, bool),
     SetFilePriority(usize, FilePriority),
     SetSequential(bool),
@@ -256,6 +258,10 @@ enum Internal {
     PieceDone(u32, bool, u64, Vec<u8>),
     CheckDone(Bitfield),
     CheckProgress(u32),
+    Moved(
+        Result<(PathBuf, Arc<Storage>), String>,
+        oneshot::Sender<Result<(), String>>,
+    ),
     Announced(usize, Result<tracker::AnnounceResponse, String>),
     DhtDone(Vec<PeerAddr>),
 }
@@ -404,6 +410,8 @@ struct Actor {
     magnet: Option<String>,
     save_dir: PathBuf,
     storage: Option<Arc<Storage>>,
+    /// Data being moved to another folder (no peers, no writes).
+    moving: bool,
     pm: Option<PieceManager>,
     file_prio: Vec<FilePriority>,
     completed_files: HashSet<usize>,
@@ -505,6 +513,7 @@ pub(crate) fn spawn(shared: Arc<EngineShared>, init: Init) -> TorrentHandle {
         magnet: init.magnet,
         save_dir: init.save_dir,
         storage: None,
+        moving: false,
         pm: None,
         file_prio: init.file_priorities.clone(),
         completed_files: HashSet::new(),
@@ -558,7 +567,8 @@ impl Actor {
     }
 
     fn active(&self) -> bool {
-        !self.user_paused
+        !self.moving
+            && !self.user_paused
             && !self.queued
             && self.checking.is_none()
             && self.error.is_none()
@@ -810,6 +820,7 @@ impl Actor {
                 }
             }
             TorrentCmd::Recheck => self.start_check(),
+            TorrentCmd::Move(dir, reply) => self.start_move(dir, reply),
             TorrentCmd::Stop(..) => {}
             TorrentCmd::SetFilePriority(i, p) => {
                 if i < self.file_prio.len() {
@@ -1012,6 +1023,18 @@ impl Actor {
                     pm.recycle(buf);
                 }
                 self.piece_done(index, ok, len)
+            }
+            Internal::Moved(res, reply) => {
+                self.moving = false;
+                let out = match res {
+                    Ok((dir, storage)) => {
+                        self.save_dir = dir;
+                        self.storage = Some(storage);
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                };
+                let _ = reply.send(out);
             }
             Internal::CheckProgress(i) => {
                 if let (Some(c), Some(m)) = (self.checking.as_mut(), &self.meta) {
@@ -1349,6 +1372,41 @@ impl Actor {
     }
 
     /// Disconnects a peer and never talks to it again in this torrent.
+    fn start_move(&mut self, dir: PathBuf, reply: oneshot::Sender<Result<(), String>>) {
+        if self.moving {
+            let _ = reply.send(Err("already moving".into()));
+            return;
+        }
+        let (Some(storage), Some(meta)) = (self.storage.clone(), self.meta.clone()) else {
+            // No data yet (magnet without metadata): only the destination changes.
+            self.save_dir = dir;
+            let _ = reply.send(Ok(()));
+            return;
+        };
+        if self.checking.is_some() {
+            let _ = reply.send(Err("the torrent is being checked".into()));
+            return;
+        }
+        self.moving = true;
+        // Peer tasks read from the old location: drop them, they reconnect afterwards.
+        let keys: Vec<[u8; 32]> = self.peers.keys().copied().collect();
+        for k in keys {
+            self.detach_peer(&k, &[]);
+        }
+        let tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                storage
+                    .relocate(&dir, &meta)
+                    .map(|s| (dir, Arc::new(s)))
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+            let _ = tx.send(Internal::Moved(res, reply));
+        });
+    }
+
     fn ban(&mut self, key: [u8; 32]) {
         self.banned.insert(key);
         self.known.remove(&key);
