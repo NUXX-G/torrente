@@ -39,6 +39,10 @@ impl Paths {
     pub fn state_db(&self) -> PathBuf {
         self.data_dir.join("state.redb")
     }
+    /// Salt, Argon2 parameters and check value of the state encryption (no secret).
+    pub fn state_key(&self) -> PathBuf {
+        self.data_dir.join("state.key")
+    }
     pub fn router_dir(&self) -> PathBuf {
         self.data_dir.join("i2pd")
     }

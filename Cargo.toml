@@ -58,6 +58,8 @@ redb = "2"
 argon2 = "0.5"
 chacha20poly1305 = "0.10"
 zeroize = { version = "1", features = ["derive"] }
+hmac = "0.12"
+rpassword = "7"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 ratatui = "0.30"
 crossterm = { version = "0.29", features = ["event-stream"] }

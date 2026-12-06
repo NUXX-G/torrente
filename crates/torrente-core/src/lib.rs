@@ -3,6 +3,7 @@
 
 pub mod api;
 pub mod config;
+pub mod crypto;
 pub mod fsutil;
 pub mod ipc;
 pub mod paths;

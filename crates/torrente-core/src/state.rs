@@ -81,6 +81,84 @@ impl State {
         })
     }
 
+    /// Seals `key` together with `value`: the key comes back on reading, so records cannot be
+    /// swapped between keys and the store can be re-encrypted without knowing the key names.
+    fn seal_bound(&self, key: &[u8], value: &[u8]) -> Vec<u8> {
+        let mut plain = Vec::with_capacity(2 + key.len() + value.len());
+        plain.extend_from_slice(&(key.len() as u16).to_be_bytes());
+        plain.extend_from_slice(key);
+        plain.extend_from_slice(value);
+        self.sealer.seal(&plain)
+    }
+
+    fn open_bound(&self, sealed: &[u8]) -> Result<(Vec<u8>, Vec<u8>), StateError> {
+        let plain = self.sealer.open(sealed)?;
+        let n = u16::from_be_bytes(
+            plain
+                .get(..2)
+                .ok_or(StateError::Unseal)?
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let key = plain.get(2..2 + n).ok_or(StateError::Unseal)?.to_vec();
+        Ok((key, plain[2 + n..].to_vec()))
+    }
+
+    /// Every record of both tables, decrypted: (torrent?, key, value).
+    fn dump(&self) -> Result<Vec<Record>, StateError> {
+        let tx = self.db.begin_read().map_err(db)?;
+        let mut out = Vec::new();
+        let t = tx.open_table(TORRENTS).map_err(db)?;
+        for item in t.iter().map_err(db)? {
+            let (_, v) = item.map_err(db)?;
+            let (k, v) = self.open_bound(v.value())?;
+            out.push((true, k, v));
+        }
+        let t = tx.open_table(KV).map_err(db)?;
+        for item in t.iter().map_err(db)? {
+            let (_, v) = item.map_err(db)?;
+            let (k, v) = self.open_bound(v.value())?;
+            out.push((false, k, v));
+        }
+        Ok(out)
+    }
+
+    /// Re-encrypts the store at `path` from sealer `from` to sealer `to` (turning encryption
+    /// on or off, or changing the password). Written to a new file first; the old file is
+    /// then overwritten with zeros and replaced, so a crash never loses the state.
+    pub fn migrate(
+        path: &Path,
+        from: Arc<dyn Sealer>,
+        to: Arc<dyn Sealer>,
+    ) -> Result<(), StateError> {
+        let records = State::open(path, from)?.dump()?;
+        let tmp = path.with_extension("migrating");
+        let _ = wipe_file(&tmp);
+        {
+            let new = State::open(&tmp, to)?;
+            let tx = new.db.begin_write().map_err(db)?;
+            {
+                let mut tt = tx.open_table(TORRENTS).map_err(db)?;
+                let mut kv = tx.open_table(KV).map_err(db)?;
+                for (torrent, k, v) in &records {
+                    let sealed = new.seal_bound(k, v);
+                    if *torrent {
+                        tt.insert(new.sealer.key(k).as_slice(), sealed.as_slice())
+                            .map_err(db)?;
+                    } else {
+                        let name = hex_key(&new.sealer.key(k));
+                        kv.insert(name.as_str(), sealed.as_slice()).map_err(db)?;
+                    }
+                }
+            }
+            tx.commit().map_err(db)?;
+        }
+        drop(records);
+        wipe_file(path)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
     /// Stores (or replaces) a torrent's record, keyed by its info-hash.
     pub fn put_torrent(&self, info_hash: &[u8; 20], record: &[u8]) -> Result<(), StateError> {
         let tx = self.db.begin_write().map_err(db)?;
@@ -88,7 +166,7 @@ impl State {
             let mut t = tx.open_table(TORRENTS).map_err(db)?;
             t.insert(
                 self.sealer.key(info_hash).as_slice(),
-                self.sealer.seal(record).as_slice(),
+                self.seal_bound(info_hash, record).as_slice(),
             )
             .map_err(db)?;
         }
@@ -103,7 +181,7 @@ impl State {
             for (ih, rec) in records {
                 t.insert(
                     self.sealer.key(ih).as_slice(),
-                    self.sealer.seal(rec).as_slice(),
+                    self.seal_bound(ih, rec).as_slice(),
                 )
                 .map_err(db)?;
             }
@@ -131,7 +209,7 @@ impl State {
             for (ih, rec) in records {
                 t.insert(
                     self.sealer.key(ih).as_slice(),
-                    self.sealer.seal(rec).as_slice(),
+                    self.seal_bound(ih, rec).as_slice(),
                 )
                 .map_err(db)?;
             }
@@ -156,7 +234,7 @@ impl State {
         let mut out = Vec::new();
         for item in t.iter().map_err(db)? {
             let (_, v) = item.map_err(db)?;
-            out.push(self.sealer.open(v.value())?);
+            out.push(self.open_bound(v.value())?.1);
         }
         Ok(out)
     }
@@ -166,8 +244,11 @@ impl State {
         let tx = self.db.begin_write().map_err(db)?;
         {
             let mut t = tx.open_table(KV).map_err(db)?;
-            t.insert(k.as_str(), self.sealer.seal(value).as_slice())
-                .map_err(db)?;
+            t.insert(
+                k.as_str(),
+                self.seal_bound(key.as_bytes(), value).as_slice(),
+            )
+            .map_err(db)?;
         }
         tx.commit().map_err(db)
     }
@@ -177,7 +258,14 @@ impl State {
         let tx = self.db.begin_read().map_err(db)?;
         let t = tx.open_table(KV).map_err(db)?;
         match t.get(k.as_str()).map_err(db)? {
-            Some(v) => Ok(Some(self.sealer.open(v.value())?)),
+            Some(v) => {
+                let (name, value) = self.open_bound(v.value())?;
+                // A record moved under another key is rejected.
+                if name != key.as_bytes() {
+                    return Err(StateError::Unseal);
+                }
+                Ok(Some(value))
+            }
             None => Ok(None),
         }
     }
@@ -240,6 +328,9 @@ pub fn wipe_file(path: &Path) -> Result<(), StateError> {
     Ok(())
 }
 
+/// A decrypted record: (in the torrents table?, key, value).
+type Record = (bool, Vec<u8>, Vec<u8>);
+
 fn hex_key(k: &[u8]) -> String {
     k.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -285,5 +376,51 @@ mod tests {
         assert_eq!(s.torrents().unwrap(), vec![b"b2".to_vec()]);
         s.sync_torrents(&[]).unwrap();
         assert!(s.torrents().unwrap().is_empty());
+    }
+
+    #[test]
+    fn migrates_between_plain_and_encrypted() {
+        use crate::crypto::Encrypted;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("state.redb");
+        {
+            let s = State::open(&p, Arc::new(Plain)).unwrap();
+            s.put_torrent(&[7; 20], b"Some Torrent Name record")
+                .unwrap();
+            s.put("identity.private_key", b"KEYDATA-123").unwrap();
+        }
+        let enc: Arc<dyn Sealer> =
+            Arc::new(Encrypted::create(&d.path().join("state.key"), "pw").unwrap());
+        State::migrate(&p, Arc::new(Plain), enc.clone()).unwrap();
+        // Nothing readable on disk any more.
+        let raw = std::fs::read(&p).unwrap();
+        for needle in [&b"Some Torrent"[..], b"KEYDATA", b"identity", &[7u8; 20]] {
+            assert!(!raw.windows(needle.len()).any(|w| w == needle));
+        }
+        assert!(!p.with_extension("migrating").exists());
+        {
+            let s = State::open(&p, enc.clone()).unwrap();
+            assert_eq!(
+                s.torrents().unwrap(),
+                vec![b"Some Torrent Name record".to_vec()]
+            );
+            assert_eq!(
+                s.get("identity.private_key").unwrap(),
+                Some(b"KEYDATA-123".to_vec())
+            );
+            // The wrong key cannot read it.
+            let other: Arc<dyn Sealer> =
+                Arc::new(Encrypted::create(&d.path().join("other.key"), "pw2").unwrap());
+            drop(s);
+            assert!(State::open(&p, other).unwrap().torrents().is_err());
+        }
+        // And back to plain.
+        State::migrate(&p, enc, Arc::new(Plain)).unwrap();
+        let s = State::open(&p, Arc::new(Plain)).unwrap();
+        assert_eq!(
+            s.get("identity.private_key").unwrap(),
+            Some(b"KEYDATA-123".to_vec())
+        );
+        assert_eq!(s.torrents().unwrap().len(), 1);
     }
 }

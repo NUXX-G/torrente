@@ -10,6 +10,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use torrente_core::api::Api;
 use torrente_core::ipc::{self, IpcClient};
+use torrente_core::crypto::{prepare_state, CryptoError, PasswordPrompt};
 use torrente_core::service::{self, Service, ServiceOptions};
 use torrente_core::{Config, Paths};
 
@@ -108,6 +109,33 @@ fn init_logs(paths: &Paths, cfg: &Config) {
     }
 }
 
+/// Asks for the state password on the terminal (never echoed).
+fn ask_password(why: PasswordPrompt) -> Option<String> {
+    let first = match why {
+        PasswordPrompt::Unlock => "State password: ",
+        PasswordPrompt::New => {
+            eprintln!(
+                "State encryption is on: choose a password. It cannot be recovered; without it \
+                 the torrent list and the persistent identity are lost."
+            );
+            "New state password: "
+        }
+        PasswordPrompt::Disable => "State encryption was turned off. Password to decrypt it: ",
+    };
+    let pw = rpassword::prompt_password(first).ok()?;
+    if why == PasswordPrompt::New {
+        let again = rpassword::prompt_password("Repeat the password: ").ok()?;
+        if again != pw {
+            eprintln!("The passwords do not match.");
+            torrente_core::crypto::forget(again);
+            torrente_core::crypto::forget(pw);
+            return None;
+        }
+        torrente_core::crypto::forget(again);
+    }
+    (!pw.is_empty()).then_some(pw)
+}
+
 fn service_options(cli: &Cli) -> ServiceOptions {
     ServiceOptions {
         sam_override: cli.sam.map(|a| torrente_sam::SamConfig {
@@ -126,7 +154,24 @@ async fn start_service(
     cfg: &Config,
 ) -> Result<(Arc<Service>, ipc::IpcServer)> {
     ipc::ensure_single_instance(paths).await?;
-    let svc = Service::start(paths.clone(), cfg.clone(), service_options(cli)).await?;
+    let mut opts = service_options(cli);
+    // Unlock (or turn on/off) state encryption before anything reads the state.
+    let (p, encrypt) = (paths.clone(), cfg.privacy.encrypt_state);
+    let sealer = tokio::task::spawn_blocking(move || {
+        let mut tries = 0;
+        loop {
+            match prepare_state(&p, encrypt, ask_password) {
+                Err(CryptoError::WrongPassword) if tries < 2 => {
+                    tries += 1;
+                    eprintln!("Wrong password.");
+                }
+                r => break r,
+            }
+        }
+    })
+    .await??;
+    opts.sealer = sealer.map(|s| s as Arc<dyn service::SealerDebug>);
+    let svc = Service::start(paths.clone(), cfg.clone(), opts).await?;
     let server = ipc::serve(svc.clone(), paths).await?;
     Ok((svc, server))
 }
