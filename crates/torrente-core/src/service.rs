@@ -248,8 +248,8 @@ impl Service {
             let sam = match self.ensure_router().await {
                 Ok(s) => s,
                 Err(e) => {
-                    self.set_router_state(RouterState::Down);
                     self.set_error(Some(e));
+                    self.set_router_state(RouterState::Down);
                     self.wait(&mut shutdown, Duration::from_secs(30)).await;
                     continue;
                 }
@@ -263,14 +263,15 @@ impl Service {
                     .as_ref()
                     .is_some_and(|r| *r.mode() == RouterMode::Bundled)
                     && self.session.lock().expect("session").since.is_none();
+                // The error first: whoever sees `Down` must also see why.
+                if !starting {
+                    self.set_error(Some(sam_help(sam.tcp_port)));
+                }
                 self.set_router_state(if starting {
                     RouterState::Starting
                 } else {
                     RouterState::Down
                 });
-                if !starting {
-                    self.set_error(Some(sam_help(sam.tcp_port)));
-                }
                 self.wait(&mut shutdown, backoff).await;
                 backoff = (backoff * 2).min(Duration::from_secs(30));
                 continue;
@@ -359,8 +360,8 @@ impl Service {
                 self.set_error(None);
                 backoff = Duration::from_secs(2);
             } else if !self.stopping() {
-                self.set_router_state(RouterState::Down);
                 self.set_error(Some("the I2P session was lost; reconnecting".into()));
+                self.set_router_state(RouterState::Down);
             }
         }
     }
