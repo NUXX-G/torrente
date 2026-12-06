@@ -9,6 +9,7 @@ use ratatui::widgets::{
 };
 use ratatui::Frame;
 use torrente_core::api::{Priority, RouterState, State, TorrentInfo};
+use torrente_core::config::TunnelProfile;
 
 use crate::app::{App, Modal, Screen, Tab, HISTORY};
 use crate::fmt;
@@ -28,6 +29,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     header(f, app, rows[0]);
     match app.screen {
         Screen::Torrents => torrents_screen(f, app, rows[1]),
+        Screen::Settings => settings_screen(f, app, rows[1]),
         other => placeholder(f, app, rows[1], other),
     }
     status_bar(f, app, rows[2]);
@@ -38,7 +40,186 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Modal::Add { input, error } => add_dialog(f, app, &input, error.as_deref()),
         Modal::Remove { name, .. } => remove_dialog(f, app, &name),
         Modal::Quit => quit_dialog(f, app),
+        Modal::Profile { sel } => profile_dialog(f, app, sel),
+        Modal::Regenerate => regenerate_dialog(f, app),
     }
+}
+
+/// Settings: privacy choices with what each one costs, and what affects speed.
+fn settings_screen(f: &mut Frame, app: &App, area: Rect) {
+    let t = &app.theme;
+    let label = |k: &str| Span::styled(format!("{:<22}", app.t(k)), t.style(t.dim));
+    let key = |k: &str| Span::styled(format!("  [{k}]"), t.style(t.accent));
+    let mut lines = vec![Line::styled(
+        app.t("settings.privacy").to_owned(),
+        t.title(),
+    )];
+    match &app.status {
+        None => lines.push(Line::raw(app.t("msg.disconnected").to_owned())),
+        Some(st) => {
+            let pk = format!("profile.{}", st.tunnel_profile);
+            let low = st.hops.0 <= 1;
+            lines.push(Line::from(vec![
+                label("settings.profile"),
+                Span::styled(
+                    format!(
+                        "{} ({} {}, {} {})",
+                        app.i18n.t(&pk),
+                        st.hops.0,
+                        app.t("status.hops"),
+                        st.hops.1,
+                        app.t("settings.tunnels")
+                    ),
+                    t.style(if low { t.warn } else { t.ok }),
+                ),
+                key("t"),
+            ]));
+            if low {
+                lines.push(Line::styled(
+                    format!("  {}", app.t("profile.warn_fast")),
+                    t.style(t.warn),
+                ));
+            }
+            lines.push(Line::from(vec![
+                label("settings.identity"),
+                Span::raw(app.i18n.t(&format!("status.{}", st.identity)).to_owned()),
+                key("i"),
+                if st.identity == "persistent" {
+                    key("R")
+                } else {
+                    Span::raw("")
+                },
+            ]));
+            lines.push(Line::styled(
+                format!("  {}", app.t(&format!("settings.identity_{}", st.identity))),
+                t.style(t.dim),
+            ));
+            lines.push(Line::from(vec![
+                label("settings.encryption"),
+                Span::styled(
+                    app.t(if st.state_encrypted {
+                        "settings.on"
+                    } else {
+                        "settings.off"
+                    })
+                    .to_owned(),
+                    t.style(if st.state_encrypted { t.ok } else { t.warn }),
+                ),
+            ]));
+            lines.push(Line::styled(
+                format!("  {}", app.t("settings.encryption_help")),
+                t.style(t.dim),
+            ));
+            if st.identity == "persistent" && !st.state_encrypted {
+                lines.push(Line::styled(
+                    format!("  {}", app.t("settings.persistent_plain")),
+                    t.style(t.warn),
+                ));
+            }
+        }
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(app.t("settings.speed").to_owned(), t.title()));
+    for k in [
+        "settings.speed_hops",
+        "settings.speed_tunnels",
+        "settings.speed_share",
+        "settings.speed_daemon",
+    ] {
+        lines.push(Line::raw(format!("• {}", app.t(k))));
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(
+        app.t("settings.file_hint").to_owned(),
+        t.style(t.dim),
+    ));
+    f.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(block(app, app.t(Screen::Settings.key())))
+            .style(t.base()),
+        area,
+    );
+}
+
+fn profile_dialog(f: &mut Frame, app: &App, sel: usize) {
+    let t = &app.theme;
+    let area = centered(f.area(), 72, 13);
+    f.render_widget(Clear, area);
+    let mut lines = Vec::new();
+    for (i, p) in TunnelProfile::ALL.iter().enumerate() {
+        let name = torrente_core::service::profile_name(*p);
+        let shape = match p {
+            TunnelProfile::Max => "3 / 3",
+            TunnelProfile::Balanced => "2 / 4",
+            TunnelProfile::Fast => "1 / 5",
+            TunnelProfile::Custom => "0-3 / 1-8",
+        };
+        let mark = if i == sel { "> " } else { "  " };
+        let style = if i == sel {
+            t.style(t.accent).add_modifier(Modifier::BOLD)
+        } else {
+            t.base()
+        };
+        lines.push(Line::styled(
+            format!(
+                "{mark}{} {:<20} {shape}",
+                i + 1,
+                app.i18n.t(&format!("profile.{name}"))
+            ),
+            style,
+        ));
+    }
+    lines.push(Line::raw(""));
+    let p = TunnelProfile::ALL[sel];
+    let name = torrente_core::service::profile_name(p);
+    lines.push(Line::raw(
+        app.i18n.t(&format!("profile.{name}_help")).to_owned(),
+    ));
+    if matches!(p, TunnelProfile::Fast | TunnelProfile::Custom) {
+        lines.push(Line::styled(
+            app.t(if p == TunnelProfile::Fast {
+                "profile.warn_fast"
+            } else {
+                "profile.warn_custom"
+            })
+            .to_owned(),
+            t.style(t.warn).add_modifier(Modifier::BOLD),
+        ));
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(
+        app.t("profile.keys").to_owned(),
+        t.style(t.dim),
+    ));
+    f.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(block(app, app.t("profile.title")))
+            .style(t.base()),
+        area,
+    );
+}
+
+fn regenerate_dialog(f: &mut Frame, app: &App) {
+    let area = centered(f.area(), 64, 7);
+    f.render_widget(Clear, area);
+    let lines = vec![
+        Line::raw(app.t("identity.regen_question").to_owned()),
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled(app.t("quit.yes").to_owned(), app.theme.style(app.theme.err)),
+            Span::raw("   "),
+            Span::raw(app.t("quit.no").to_owned()),
+        ]),
+    ];
+    f.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: true })
+            .block(block(app, app.t("identity.regen_title")))
+            .style(app.theme.base()),
+        area,
+    );
 }
 
 fn block<'a>(app: &App, title: &'a str) -> Block<'a> {
@@ -747,6 +928,7 @@ fn help(f: &mut Frame, app: &App) {
         "help.queue",
         "help.announce",
         "help.screens",
+        "help.profile",
         "help.theme",
         "help.mouse",
         "help.quit",

@@ -361,6 +361,9 @@ pub struct Status {
     /// Mean round trip to peers, in ms (tunnel latency of both ends), when measured.
     #[serde(default)]
     pub latency_ms: Option<u64>,
+    /// The local state is encrypted with a password.
+    #[serde(default)]
+    pub state_encrypted: bool,
     /// Tor status when the antimalware lookups use it (phase 8).
     pub tor: Option<String>,
     pub session_uptime_secs: Option<u64>,

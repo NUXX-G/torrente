@@ -9,7 +9,10 @@ use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use ratatui::layout::Rect;
-use torrente_core::api::{AddRequest, AddSource, Api, Detail, Priority, Status, TorrentInfo};
+use torrente_core::api::{
+    AddRequest, AddSource, Api, Detail, Priority, PrivacyChange, Status, TorrentInfo,
+};
+use torrente_core::config::{IdentityMode, TunnelProfile};
 
 use crate::i18n::I18n;
 use crate::theme::Theme;
@@ -94,6 +97,12 @@ pub enum Modal {
         name: String,
     },
     Quit,
+    /// Tunnel profile chooser; `sel` indexes `TunnelProfile::ALL`.
+    Profile {
+        sel: usize,
+    },
+    /// Confirm throwing away the persistent identity.
+    Regenerate,
 }
 
 /// What the event loop must do after an input.
@@ -326,6 +335,24 @@ impl App {
             }
             Modal::Add { input, .. } => return self.key_add(k, input).await,
             Modal::Remove { id, .. } => return self.key_remove(k, &id).await,
+            Modal::Profile { sel } => return self.key_profile(k, sel).await,
+            Modal::Regenerate => {
+                self.modal = Modal::None;
+                if matches!(
+                    k.code,
+                    KeyCode::Char('y' | 'Y' | 's' | 'S') | KeyCode::Enter
+                ) {
+                    let r = self
+                        .api
+                        .set_privacy(PrivacyChange {
+                            regenerate_identity: true,
+                            ..PrivacyChange::default()
+                        })
+                        .await;
+                    self.report(r.map(|_| "msg.identity_new"));
+                }
+                return Action::Refresh;
+            }
             Modal::Quit => {
                 return match k.code {
                     KeyCode::Char('y' | 'Y' | 's' | 'S') | KeyCode::Enter => Action::Quit,
@@ -357,6 +384,47 @@ impl App {
             }
             KeyCode::Char('T') => {
                 self.theme = self.theme.toggled();
+                Action::None
+            }
+            KeyCode::Char('t') => {
+                let current = self
+                    .status
+                    .as_ref()
+                    .and_then(|s| {
+                        TunnelProfile::ALL.iter().position(|p| {
+                            torrente_core::service::profile_name(*p) == s.tunnel_profile
+                        })
+                    })
+                    .unwrap_or(0);
+                self.modal = Modal::Profile { sel: current };
+                Action::None
+            }
+            KeyCode::Char('i') if self.screen == Screen::Settings => {
+                let next = match self.status.as_ref().map(|s| s.identity.as_str()) {
+                    Some("persistent") => IdentityMode::Ephemeral,
+                    _ => IdentityMode::Persistent,
+                };
+                let r = self
+                    .api
+                    .set_privacy(PrivacyChange {
+                        identity: Some(next),
+                        ..PrivacyChange::default()
+                    })
+                    .await;
+                self.report(r.map(|_| "msg.identity_changed"));
+                Action::Refresh
+            }
+            KeyCode::Char('R') if self.screen == Screen::Settings => {
+                if self
+                    .status
+                    .as_ref()
+                    .is_some_and(|s| s.identity == "persistent")
+                {
+                    self.modal = Modal::Regenerate;
+                } else {
+                    let m = self.t("msg.identity_ephemeral").to_owned();
+                    self.info(m);
+                }
                 Action::None
             }
             _ if self.screen != Screen::Torrents => Action::None,
@@ -436,12 +504,51 @@ impl App {
                 };
                 Action::None
             }
-            KeyCode::Char('t') => {
-                let m = self.t("msg.profile_later").to_owned();
-                self.info(m);
-                Action::None
-            }
             _ => self.key_torrent(k).await,
+        }
+    }
+
+    async fn key_profile(&mut self, k: KeyEvent, sel: usize) -> Action {
+        let n = TunnelProfile::ALL.len();
+        match k.code {
+            KeyCode::Up => {
+                self.modal = Modal::Profile {
+                    sel: (sel + n - 1) % n,
+                }
+            }
+            KeyCode::Down | KeyCode::Char('t') | KeyCode::Tab => {
+                self.modal = Modal::Profile { sel: (sel + 1) % n }
+            }
+            KeyCode::Char(c @ '1'..='4') => {
+                self.modal = Modal::Profile {
+                    sel: (c as u8 - b'1') as usize,
+                }
+            }
+            KeyCode::Enter => {
+                self.modal = Modal::None;
+                let r = self
+                    .api
+                    .set_privacy(PrivacyChange {
+                        profile: Some(TunnelProfile::ALL[sel]),
+                        ..PrivacyChange::default()
+                    })
+                    .await;
+                self.report(r.map(|_| "msg.profile_changed"));
+                return Action::Refresh;
+            }
+            _ => self.modal = Modal::None,
+        }
+        Action::None
+    }
+
+    /// Shows the outcome of an API call in the message line.
+    fn report(&mut self, r: torrente_core::api::ApiResult<&str>) {
+        match r {
+            Ok(key) => {
+                let m = self.t(key).to_owned();
+                self.info(m);
+            }
+            Err(e) => self.error(e.to_string()),
         }
     }
 

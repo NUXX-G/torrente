@@ -205,3 +205,28 @@ each section.
 - **Piece buffer pool**: buffers come back after hashing/writing and are reused for the next
   piece (up to the write-cache budget, max 16), avoiding a fresh piece-sized allocation and
   its page faults for every piece.
+
+## Tunnel profiles, identity, state encryption (phase 7)
+
+- **Crates**: `argon2` 0.5, `chacha20poly1305` 0.10 (XChaCha20-Poly1305), `hmac` 0.12 with
+  `sha2`, `zeroize` — all RustCrypto, pure Rust, audited/widely used; `rpassword` 7 to read the
+  password without echo. Discarded: `ring`/`aws-lc` (C/asm toolchains, harder cross builds),
+  `age` (file format oriented, larger).
+- **Key file** `data/state.key` (0600): Argon2id parameters (64 MiB, t = 3, p = 1), 16-byte
+  salt and a sealed check value; never the password or a key. Parameters read back are
+  bounded, so a tampered file cannot make us allocate gigabytes.
+- **Two derived keys** (Argon2id output 64 bytes): encryption key and HMAC key. Values are
+  `nonce(24) || XChaCha20-Poly1305(key_len || key || value)`; lookup keys are
+  HMAC-SHA-256(name), so the database reveals neither info-hashes nor setting names, and a
+  record moved under another key is rejected.
+- **Turning encryption on/off** (`privacy.encrypt_state` in config.toml) is applied at the
+  next start: the state is rewritten to a new file with the new sealer, then the old file
+  is overwritten with zeros and replaced (a crash leaves the old state usable). Changing the
+  setting from the interface is not offered: it needs a password prompt before the service
+  starts, which is where it happens now.
+- **Profile / identity changes at runtime** (`Api::set_privacy`): the setting is saved and the
+  SAM session is re-created, so the kill switch holds traffic for the few seconds the new
+  tunnels take. Switching to ephemeral, or regenerating, deletes the stored key.
+- **Persistent identity without state encryption** is allowed but the Settings screen warns
+  that the key is stored unencrypted (privacy > comfort, but not forcing a password on
+  people who choose persistence for ratio trackers).

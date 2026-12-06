@@ -62,6 +62,7 @@ impl Api for Fake {
             active: 1,
             peers: 7,
             latency_ms: Some(2400),
+            state_encrypted: false,
             tor: Some("off".into()),
             session_uptime_secs: None,
         })
@@ -188,6 +189,9 @@ async fn renders_everything_at_many_sizes() {
                             id: "x".into(),
                             name: "y".into(),
                         },
+                        Modal::Profile { sel: 2 },
+                        Modal::Profile { sel: 3 },
+                        Modal::Regenerate,
                     ] {
                         app.modal = modal;
                         for (w, h) in [(1, 1), (10, 4), (40, 12), (80, 24), (120, 34), (250, 70)] {
@@ -214,4 +218,24 @@ async fn shows_kill_switch_help_and_rows() {
     assert!(text.contains("Max anonymity (3 hops)"));
     let svg = snapshot::to_svg(&snapshot::render(&mut app, 100, 30), "t");
     assert!(svg.starts_with("<svg") && svg.trim_end().ends_with("</svg>"));
+}
+
+#[tokio::test]
+async fn settings_and_profile_chooser() {
+    let mut opts = TuiOptions::from_config(&Config::default(), true);
+    opts.language = Language::Es;
+    let mut app = new_app(Arc::new(Fake), &opts);
+    app.refresh().await;
+    app.screen = Screen::Settings;
+    let text = snapshot::to_text(&snapshot::render(&mut app, 110, 34));
+    println!("{text}");
+    assert!(text.contains("Perfil de túnel"), "{text}");
+    assert!(text.contains("Identidad I2P"));
+    assert!(text.contains("Cifrado del estado"));
+    assert!(text.contains("Qué afecta a la velocidad"));
+    app.modal = Modal::Profile { sel: 2 };
+    let text = snapshot::to_text(&snapshot::render(&mut app, 110, 34));
+    println!("{text}");
+    assert!(text.contains("Rápido"));
+    assert!(text.contains("Aviso"), "the Fast profile shows a warning");
 }

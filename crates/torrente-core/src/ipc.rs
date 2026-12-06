@@ -453,6 +453,7 @@ mod tests {
                 active: 0,
                 peers: 7,
                 latency_ms: Some(2400),
+                state_encrypted: false,
                 tor: None,
                 session_uptime_secs: None,
             })

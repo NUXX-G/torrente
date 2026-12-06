@@ -503,6 +503,7 @@ impl Api for Service {
                 .filter(|s| matches!(s.state, TorrentState::Downloading | TorrentState::Seeding))
                 .count(),
             peers: list.iter().map(|s| s.peers).sum(),
+            state_encrypted: self.paths.state_key().exists(),
             latency_ms: {
                 // Weighted by the number of peers of each torrent.
                 let (sum, n) = list
