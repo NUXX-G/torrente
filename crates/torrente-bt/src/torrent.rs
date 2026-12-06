@@ -317,6 +317,17 @@ impl MetaFetch {
         }
     }
 
+    /// Drops everything a peer supplied or was asked for (it left, refused or stalled), so a
+    /// silent single source cannot lock the fetch.
+    fn drop_peer(&mut self, key: [u8; 32]) {
+        self.requested.retain(|_, (_, k)| *k != key);
+        for p in self.pieces.iter_mut() {
+            if p.as_ref().is_some_and(|(_, k)| *k == key) {
+                *p = None;
+            }
+        }
+    }
+
     /// The peer already supplying this round, if any.
     fn source(&self) -> Option<[u8; 32]> {
         self.pieces
@@ -1107,7 +1118,11 @@ impl Actor {
                         k.next_try = Instant::now() + Duration::from_secs(60);
                     }
                     if let Some(f) = self.fetch.as_mut() {
-                        f.requested.retain(|_, (_, k)| *k != key);
+                        if f.single_source {
+                            f.drop_peer(key);
+                        } else {
+                            f.requested.retain(|_, (_, k)| *k != key);
+                        }
                     }
                 }
             }
@@ -1266,9 +1281,21 @@ impl Actor {
     fn metadata_request(&mut self, key: [u8; 32]) {
         let Some(f) = self.fetch.as_mut() else { return };
         let now = Instant::now();
-        // Expire stale requests.
-        f.requested
-            .retain(|_, (t, _)| now.duration_since(*t) < Duration::from_secs(60));
+        // Expire stale requests; a single source that stalls loses its round.
+        let stale: Vec<[u8; 32]> = f
+            .requested
+            .values()
+            .filter(|(t, _)| now.duration_since(*t) >= Duration::from_secs(60))
+            .map(|(_, k)| *k)
+            .collect();
+        for k in stale {
+            if f.single_source {
+                f.drop_peer(k);
+                *f.strikes.entry(k).or_insert(0) += 1;
+            } else {
+                f.requested.retain(|_, (_, rk)| *rk != k);
+            }
+        }
         let missing: Vec<u32> = (0..f.pieces.len() as u32)
             .filter(|i| f.pieces[*i as usize].is_none() && !f.requested.contains_key(i))
             .take(4)
@@ -1370,7 +1397,14 @@ impl Actor {
             }
             MetadataMsg::Reject(p) => {
                 if let Some(f) = self.fetch.as_mut() {
-                    f.requested.remove(&p);
+                    if f.requested.get(&p).map(|r| r.1) == Some(key) {
+                        if f.single_source {
+                            // The chosen source refuses: free the round for another peer.
+                            f.drop_peer(key);
+                        } else {
+                            f.requested.remove(&p);
+                        }
+                    }
                 }
             }
             MetadataMsg::Request(_) => {}

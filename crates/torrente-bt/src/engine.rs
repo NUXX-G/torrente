@@ -23,6 +23,10 @@ use crate::udp_tracker::UdpTracker;
 use crate::wire;
 
 const MAX_PENDING_HANDSHAKES: usize = 64;
+/// Pending incoming handshakes allowed from a single destination.
+const MAX_PENDING_PER_PEER: u8 = 2;
+/// An incoming stream must send its handshake quickly (the stream itself is already open).
+const INCOMING_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What to do when a ratio or seeding-time limit is reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -284,6 +288,7 @@ impl Engine {
         // Bounded number of handshakes in progress: a flood of incoming streams cannot
         // create unbounded tasks.
         let pending = Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_HANDSHAKES));
+        let per_peer: Arc<std::sync::Mutex<HashMap<[u8; 32], u8>>> = Arc::default();
         let mut gen = self.shared.transport_gen.subscribe();
         tokio::spawn(async move {
             loop {
@@ -295,14 +300,37 @@ impl Engine {
                 };
                 match res {
                     Ok((mut stream, addr)) => {
+                        let key = addr.hash();
+                        {
+                            let mut pp = per_peer.lock().expect("per-peer");
+                            let n = pp.entry(key).or_insert(0);
+                            if *n >= MAX_PENDING_PER_PEER {
+                                continue; // one destination may not hog the slots
+                            }
+                            *n += 1;
+                        }
+                        let release = {
+                            let pp = per_peer.clone();
+                            move || {
+                                let mut pp = pp.lock().expect("per-peer");
+                                if let Some(n) = pp.get_mut(&key) {
+                                    *n -= 1;
+                                    if *n == 0 {
+                                        pp.remove(&key);
+                                    }
+                                }
+                            }
+                        };
                         let Ok(permit) = pending.clone().try_acquire_owned() else {
+                            release();
                             continue; // too many half-open connections: drop this one
                         };
                         let torrents = torrents.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
+                            let _guard = Defer(Some(release));
                             let hs = tokio::time::timeout(
-                                crate::peer::HANDSHAKE_TIMEOUT,
+                                INCOMING_HANDSHAKE_TIMEOUT,
                                 wire::read_handshake(&mut stream),
                             )
                             .await;
@@ -632,5 +660,16 @@ impl Engine {
             }
         }
         self.torrents.write().expect("torrents lock").clear();
+    }
+}
+
+/// Runs a closure when dropped.
+struct Defer<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> Drop for Defer<F> {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f();
+        }
     }
 }
