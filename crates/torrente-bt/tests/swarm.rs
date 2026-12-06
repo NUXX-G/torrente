@@ -747,3 +747,51 @@ async fn dht_finds_peers_without_trackers() {
         files[0].1
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn moves_data_and_keeps_seeding() {
+    let net = MemoryNetwork::new();
+    let s_t = net.node(140);
+    let l_t = net.node(141);
+    let files = vec![("x.bin", data(300_000, 11)), ("b.bin", data(70_000, 12))];
+    let meta = Arc::new(Metainfo::from_bytes(&make_torrent(&files, 32 * 1024, None)).unwrap());
+    let quarantine = tempfile::tempdir().unwrap();
+    write_files(quarantine.path(), &files);
+    let seeder = Engine::new(s_t.clone(), settings());
+    let id = seeder
+        .add(
+            Source::Metainfo(meta.clone()),
+            AddOptions::new(quarantine.path().into()),
+        )
+        .unwrap();
+    wait_for(&seeder, |s| s.state == TorrentState::Seeding, 20).await;
+    let final_dir = tempfile::tempdir().unwrap();
+    let dest = final_dir.path().join("library");
+    seeder.move_storage(id, dest.clone()).await.unwrap();
+    assert!(!quarantine.path().join("set").exists());
+    assert_eq!(std::fs::read(dest.join("set/x.bin")).unwrap(), files[0].1);
+    // Moving onto existing data is refused.
+    std::fs::create_dir_all(quarantine.path().join("set")).unwrap();
+    assert!(seeder
+        .move_storage(id, quarantine.path().into())
+        .await
+        .is_err());
+    // A leecher still gets everything, now read from the new folder.
+    let l_dir = tempfile::tempdir().unwrap();
+    let leecher = Engine::new(l_t, settings());
+    let lid = leecher
+        .add(
+            Source::Metainfo(meta.clone()),
+            AddOptions::new(l_dir.path().into()),
+        )
+        .unwrap();
+    leecher
+        .add_peers(lid, vec![s_t.local()], PeerSource::Manual)
+        .await
+        .unwrap();
+    wait_for(&leecher, |s| s.state == TorrentState::Seeding, 30).await;
+    assert_eq!(
+        std::fs::read(l_dir.path().join("set/b.bin")).unwrap(),
+        files[1].1
+    );
+}
