@@ -31,4 +31,4 @@ pub use torrent::{
     FileDetail, FilePriority, PeerDetail, PeerSource, ResumeData, TorrentDetail, TorrentSnapshot,
     TorrentState, TrackerDetail,
 };
-pub use transport::{PeerAddr, SamTransport, Transport};
+pub use transport::{OfflineTransport, PeerAddr, SamTransport, Transport};

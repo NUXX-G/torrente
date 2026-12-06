@@ -22,6 +22,8 @@ use crate::transport::{PeerAddr, Transport};
 use crate::udp_tracker::UdpTracker;
 use crate::wire;
 
+const MAX_PENDING_HANDSHAKES: usize = 64;
+
 /// What to do when a ratio or seeding-time limit is reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LimitAction {
@@ -148,6 +150,8 @@ pub(crate) struct EngineShared {
     pub online: watch::Receiver<bool>,
     online_tx: watch::Sender<bool>,
     transport: RwLock<Arc<dyn Transport>>,
+    /// Bumped on every transport change so the accept loop drops the old one.
+    transport_gen: watch::Sender<u64>,
     udp: RwLock<Option<Arc<UdpTracker>>>,
     settings: RwLock<EngineSettings>,
     pub limit_down: Arc<RateLimiter>,
@@ -187,6 +191,7 @@ impl Engine {
             online,
             online_tx,
             transport: RwLock::new(transport.clone()),
+            transport_gen: watch::channel(0).0,
             udp: RwLock::new(None),
             settings: RwLock::new(settings),
             limit_down: Arc::new(RateLimiter::new(0)),
@@ -209,6 +214,7 @@ impl Engine {
     /// with a live transport, the kill switch keeps everything stopped.
     pub fn set_transport(&self, transport: Arc<dyn Transport>) {
         *self.shared.transport.write().expect("transport lock") = transport.clone();
+        self.shared.transport_gen.send_modify(|g| *g += 1);
         self.watch_transport(transport);
     }
 
@@ -275,13 +281,26 @@ impl Engine {
     fn spawn_accept_loop(&self) {
         let shared = self.shared.clone();
         let torrents = self.torrents.clone();
+        // Bounded number of handshakes in progress: a flood of incoming streams cannot
+        // create unbounded tasks.
+        let pending = Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_HANDSHAKES));
+        let mut gen = self.shared.transport_gen.subscribe();
         tokio::spawn(async move {
             loop {
                 let transport = shared.transport();
-                match transport.accept().await {
+                gen.borrow_and_update();
+                let res = tokio::select! {
+                    r = transport.accept() => r,
+                    _ = gen.changed() => continue,
+                };
+                match res {
                     Ok((mut stream, addr)) => {
+                        let Ok(permit) = pending.clone().try_acquire_owned() else {
+                            continue; // too many half-open connections: drop this one
+                        };
                         let torrents = torrents.clone();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             let hs = tokio::time::timeout(
                                 crate::peer::HANDSHAKE_TIMEOUT,
                                 wire::read_handshake(&mut stream),
@@ -299,8 +318,8 @@ impl Engine {
                         });
                     }
                     Err(_) => {
-                        // Session down or being replaced: wait and pick up the new transport.
-                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        // Session down: wait for a new transport (or retry after a while).
+                        let _ = tokio::time::timeout(Duration::from_secs(2), gen.changed()).await;
                     }
                 }
             }

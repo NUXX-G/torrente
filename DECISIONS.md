@@ -127,6 +127,8 @@ each section.
 
 - A metadata piece is accepted only from the peer it was requested from; each piece records
   its supplier. If the assembled info dictionary does not match the info-hash, every supplier
-  is banned for this torrent and the fetch starts over. Requests go only to peers advertising
+  get a strike and the fetch starts over from a single peer (a lone supplier is banned at
+  once; with several suppliers the culprit is unknown, so a peer is banned after 3 strikes
+  and honest peers are not punished for a liar's pieces). Requests go only to peers advertising
   the size being fetched, and a size that makes no progress for 2 minutes is dropped (a lying
   peer cannot block the fetch forever).

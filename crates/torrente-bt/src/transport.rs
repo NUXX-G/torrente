@@ -100,6 +100,42 @@ fn refused(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, what.to_owned())
 }
 
+/// Transport used while there is no I2P session: nothing can be sent or received, and
+/// `online` is permanently `false`, so the kill switch holds every torrent.
+pub struct OfflineTransport {
+    online: watch::Receiver<bool>,
+    _tx: watch::Sender<bool>,
+}
+
+impl OfflineTransport {
+    pub fn new() -> Arc<OfflineTransport> {
+        let (tx, online) = watch::channel(false);
+        Arc::new(OfflineTransport { online, _tx: tx })
+    }
+}
+
+#[async_trait]
+impl Transport for OfflineTransport {
+    async fn connect(&self, _: &PeerAddr) -> io::Result<BoxStream> {
+        Err(refused("no I2P session (kill switch)"))
+    }
+    async fn connect_host(&self, _: &str) -> io::Result<BoxStream> {
+        Err(refused("no I2P session (kill switch)"))
+    }
+    async fn accept(&self) -> io::Result<(BoxStream, PeerAddr)> {
+        std::future::pending().await
+    }
+    fn local(&self) -> PeerAddr {
+        PeerAddr::Hash([0; 32])
+    }
+    fn announce_ip(&self) -> String {
+        String::new()
+    }
+    fn online(&self) -> watch::Receiver<bool> {
+        self.online.clone()
+    }
+}
+
 /// Transport over a SAM session.
 pub struct SamTransport {
     session: Session,

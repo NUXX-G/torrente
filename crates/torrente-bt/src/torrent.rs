@@ -298,6 +298,11 @@ struct MetaFetch {
     pieces: Vec<Option<(Vec<u8>, [u8; 32])>>,
     requested: HashMap<u32, (Instant, [u8; 32])>,
     last_progress: Instant,
+    /// Failed rounds each peer took part in (several peers mixed: culprit unknown).
+    strikes: HashMap<[u8; 32], u32>,
+    /// After a mixed failed round, every piece comes from a single peer, so the next
+    /// failure identifies the liar exactly.
+    single_source: bool,
 }
 
 impl MetaFetch {
@@ -307,7 +312,19 @@ impl MetaFetch {
             pieces: Vec::new(),
             requested: HashMap::new(),
             last_progress: Instant::now(),
+            strikes: HashMap::new(),
+            single_source: false,
         }
+    }
+
+    /// The peer already supplying this round, if any.
+    fn source(&self) -> Option<[u8; 32]> {
+        self.pieces
+            .iter()
+            .flatten()
+            .map(|(_, k)| *k)
+            .chain(self.requested.values().map(|(_, k)| *k))
+            .next()
     }
 
     /// Forgets the size and every piece (a peer lied about the size or the content).
@@ -1263,6 +1280,9 @@ impl Actor {
         if advertised.is_some() && advertised != f.size {
             return;
         }
+        if f.single_source && f.source().is_some_and(|src| src != key) {
+            return;
+        }
         for i in missing {
             if p.tx.try_send(PeerCmd::RequestMetadata(i)).is_ok() {
                 f.requested.insert(i, (now, key));
@@ -1322,11 +1342,25 @@ impl Actor {
                             }
                         }
                     } else {
-                        // Forged metadata: ban every peer that contributed and start over.
+                        // Forged metadata. With one supplier the liar is known; with several,
+                        // each gets a strike and the next rounds use a single peer.
                         let suppliers: HashSet<[u8; 32]> =
                             f.pieces.iter().flatten().map(|(_, k)| *k).collect();
                         f.reset();
-                        for k in suppliers {
+                        let mut to_ban = Vec::new();
+                        if suppliers.len() == 1 {
+                            to_ban.extend(suppliers);
+                        } else {
+                            f.single_source = true;
+                            for k in suppliers {
+                                let n = f.strikes.entry(k).or_insert(0);
+                                *n += 1;
+                                if *n >= 3 {
+                                    to_ban.push(k);
+                                }
+                            }
+                        }
+                        for k in to_ban {
                             self.ban(k);
                         }
                     }

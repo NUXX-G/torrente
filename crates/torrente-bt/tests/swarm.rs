@@ -531,3 +531,39 @@ async fn recheck_detects_corruption() {
         .collect::<Vec<_>>();
     assert_eq!(missing, vec![2]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn starts_offline_then_switches_transport() {
+    let net = MemoryNetwork::new();
+    let seed_t = net.node(90);
+    let leech_t = net.node(91);
+    let files = vec![("o.bin", data(100_000, 6))];
+    let meta = Arc::new(Metainfo::from_bytes(&make_torrent(&files, 16 * 1024, None)).unwrap());
+    let seed_dir = tempfile::tempdir().unwrap();
+    write_files(seed_dir.path(), &files);
+    // The seeder starts without a session and gets its transport later.
+    let seeder = Engine::new(torrente_bt::OfflineTransport::new(), settings());
+    seeder
+        .add(
+            Source::Metainfo(meta.clone()),
+            AddOptions::new(seed_dir.path().into()),
+        )
+        .unwrap();
+    wait_for(&seeder, |s| s.state == TorrentState::Blocked, 20).await;
+    seeder.set_transport(seed_t.clone());
+    wait_for(&seeder, |s| s.state == TorrentState::Seeding, 20).await;
+    let leech_dir = tempfile::tempdir().unwrap();
+    let leecher = Engine::new(leech_t, settings());
+    let id = leecher
+        .add(
+            Source::Metainfo(meta.clone()),
+            AddOptions::new(leech_dir.path().into()),
+        )
+        .unwrap();
+    leecher
+        .add_peers(id, vec![seed_t.local()], PeerSource::Manual)
+        .await
+        .unwrap();
+    // Incoming connections reach the seeder through the new transport.
+    wait_for(&leecher, |s| s.state == TorrentState::Seeding, 60).await;
+}
