@@ -294,9 +294,33 @@ struct TrackerState {
 /// Metadata download for magnet links (BEP 9).
 struct MetaFetch {
     size: Option<usize>,
-    pieces: Vec<Option<Vec<u8>>>,
+    /// Each received piece with the peer that sent it.
+    pieces: Vec<Option<(Vec<u8>, [u8; 32])>>,
     requested: HashMap<u32, (Instant, [u8; 32])>,
+    last_progress: Instant,
 }
+
+impl MetaFetch {
+    fn new() -> Self {
+        MetaFetch {
+            size: None,
+            pieces: Vec::new(),
+            requested: HashMap::new(),
+            last_progress: Instant::now(),
+        }
+    }
+
+    /// Forgets the size and every piece (a peer lied about the size or the content).
+    fn reset(&mut self) {
+        self.size = None;
+        self.pieces.clear();
+        self.requested.clear();
+        self.last_progress = Instant::now();
+    }
+}
+
+/// How long metadata may make no progress before the advertised size is distrusted.
+const METADATA_STALL: Duration = Duration::from_secs(120);
 
 pub(crate) struct Init {
     pub info_hash: InfoHash,
@@ -374,6 +398,8 @@ struct Actor {
     peer_tx: mpsc::Sender<PeerEvent>,
     snap_tx: watch::Sender<TorrentSnapshot>,
     stopping: bool,
+    /// Peers that sent bad data (forged metadata): never contacted again by this torrent.
+    banned: HashSet<[u8; 32]>,
 }
 
 pub(crate) fn spawn(shared: Arc<EngineShared>, init: Init) -> TorrentHandle {
@@ -468,18 +494,14 @@ pub(crate) fn spawn(shared: Arc<EngineShared>, init: Init) -> TorrentHandle {
         peer_tx,
         snap_tx,
         stopping: false,
+        banned: HashSet::new(),
     };
     actor.add_known(init.peers, PeerSource::Magnet);
     match init.meta {
         Some(m) => actor.set_meta(m, init.have),
-        None => {
-            actor.fetch = Some(MetaFetch {
-                size: None,
-                pieces: Vec::new(),
-                requested: HashMap::new(),
-            })
-        }
+        None => actor.fetch = Some(MetaFetch::new()),
     }
+    actor.publish();
     tokio::spawn(actor.run(cmd_rx, internal_rx, peer_rx));
     TorrentHandle { tx, snapshot }
 }
@@ -633,7 +655,7 @@ impl Actor {
         let now = Instant::now();
         for p in peers {
             let h = p.hash();
-            if h == me {
+            if h == me || self.banned.contains(&h) {
                 continue;
             }
             let full = self.known.len() >= MAX_KNOWN_PEERS;
@@ -782,6 +804,7 @@ impl Actor {
     fn can_accept_peer(&self, key: &[u8; 32]) -> bool {
         let s = self.shared.settings();
         self.active()
+            && !self.banned.contains(key)
             && !self.peers.contains_key(key)
             && self.peers.len() < s.max_peers_per_torrent
             && self.shared.global_peers.load(Ordering::Relaxed) < s.max_peers_global
@@ -1210,6 +1233,16 @@ impl Actor {
         if f.size.is_none() && size > 0 && size <= ext::MAX_METADATA {
             f.size = Some(size);
             f.pieces = vec![None; size.div_ceil(ext::METADATA_PIECE)];
+            f.last_progress = Instant::now();
+        }
+    }
+
+    /// Disconnects a peer and never talks to it again in this torrent.
+    fn ban(&mut self, key: [u8; 32]) {
+        self.banned.insert(key);
+        self.known.remove(&key);
+        if let Some(p) = self.peers.get(&key) {
+            let _ = p.tx.try_send(PeerCmd::Close);
         }
     }
 
@@ -1226,6 +1259,10 @@ impl Actor {
         let Some(p) = self.peers.get(&key) else {
             return;
         };
+        let advertised = p.ext.as_ref().and_then(|e| e.metadata_size);
+        if advertised.is_some() && advertised != f.size {
+            return;
+        }
         for i in missing {
             if p.tx.try_send(PeerCmd::RequestMetadata(i)).is_ok() {
                 f.requested.insert(i, (now, key));
@@ -1240,8 +1277,12 @@ impl Actor {
                 total_size,
                 data,
             } => {
-                self.metadata_start(total_size);
                 let Some(f) = self.fetch.as_mut() else { return };
+                // Only accept a piece we asked this very peer for.
+                if f.requested.get(&piece).map(|r| r.1) != Some(key) {
+                    return;
+                }
+                f.requested.remove(&piece);
                 if f.size != Some(total_size) {
                     return;
                 }
@@ -1251,10 +1292,15 @@ impl Actor {
                 if idx >= f.pieces.len() || data.len() != expected {
                     return;
                 }
-                f.pieces[idx] = Some(data);
-                f.requested.remove(&piece);
+                f.pieces[idx] = Some((data, key));
+                f.last_progress = Instant::now();
                 if f.pieces.iter().all(Option::is_some) {
-                    let info: Vec<u8> = f.pieces.iter().flatten().flatten().copied().collect();
+                    let info: Vec<u8> = f
+                        .pieces
+                        .iter()
+                        .flatten()
+                        .flat_map(|(d, _)| d.iter().copied())
+                        .collect();
                     let hash: [u8; 20] = Sha1::digest(&info).into();
                     if hash == self.id.0 {
                         match Metainfo::from_info_bytes(&info) {
@@ -1276,8 +1322,13 @@ impl Actor {
                             }
                         }
                     } else {
-                        // Corrupt or malicious metadata: start over.
-                        f.pieces.iter_mut().for_each(|p| *p = None);
+                        // Forged metadata: ban every peer that contributed and start over.
+                        let suppliers: HashSet<[u8; 32]> =
+                            f.pieces.iter().flatten().map(|(_, k)| *k).collect();
+                        f.reset();
+                        for k in suppliers {
+                            self.ban(k);
+                        }
                     }
                 } else {
                     self.metadata_request(key);
@@ -1320,7 +1371,20 @@ impl Actor {
                 self.last_pex = now;
                 self.send_pex();
             }
-            if self.fetch.is_some() {
+            if let Some(f) = self.fetch.as_mut() {
+                // A size nobody can satisfy (lying peer) must not block the fetch forever.
+                if f.size.is_some() && f.last_progress.elapsed() > METADATA_STALL {
+                    f.reset();
+                    let sizes: Vec<usize> = self
+                        .peers
+                        .values()
+                        .filter_map(|p| p.ext.as_ref().filter(|e| e.ut_metadata.is_some()))
+                        .filter_map(|e| e.metadata_size)
+                        .collect();
+                    if let Some(sz) = sizes.choose(&mut rand::rng()).copied() {
+                        self.metadata_start(sz);
+                    }
+                }
                 let keys: Vec<[u8; 32]> = self
                     .peers
                     .iter()

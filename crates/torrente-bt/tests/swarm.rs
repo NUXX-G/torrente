@@ -380,3 +380,154 @@ async fn pause_remove_and_duplicates() {
     assert!(e.list().is_empty());
     assert!(!dir.path().join("set/p.bin").exists(), "data deleted");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queue_limits_active_downloads() {
+    let net = MemoryNetwork::new();
+    let t = net.node(50);
+    let e = Engine::new(
+        t,
+        EngineSettings {
+            max_active_downloads: 1,
+            ..settings()
+        },
+    );
+    let dir = tempfile::tempdir().unwrap();
+    for seed in [1u8, 2] {
+        let files = vec![("q.bin", data(50_000, seed))];
+        let mut raw = make_torrent(&files, 16 * 1024, None);
+        // Different names → different info-hashes.
+        let pos = raw.windows(3).position(|w| w == b"set").unwrap();
+        raw[pos + 2] = b'0' + seed;
+        let meta = Arc::new(Metainfo::from_bytes(&raw).unwrap());
+        e.add(Source::Metainfo(meta), AddOptions::new(dir.path().into()))
+            .unwrap();
+    }
+    wait_for(&e, |s| s.state == TorrentState::Queued, 10).await;
+    let states: Vec<TorrentState> = e.list().into_iter().map(|s| s.state).collect();
+    assert_eq!(states[0], TorrentState::Downloading, "{states:?}");
+    assert_eq!(states[1], TorrentState::Queued, "{states:?}");
+    // Pausing the first one frees the slot for the second.
+    let first = e.ids()[0];
+    e.pause(first).await.unwrap();
+    wait_for(
+        &e,
+        |s| s.state == TorrentState::Downloading && s.id != first,
+        10,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ratio_limit_pauses_seed() {
+    let net = MemoryNetwork::new();
+    let seed_t = net.node(60);
+    let leech_t = net.node(61);
+    let files = vec![("r.bin", data(200_000, 3))];
+    let meta = Arc::new(Metainfo::from_bytes(&make_torrent(&files, 16 * 1024, None)).unwrap());
+    let seed_dir = tempfile::tempdir().unwrap();
+    write_files(seed_dir.path(), &files);
+    let seeder = Engine::new(
+        seed_t.clone(),
+        EngineSettings {
+            ratio_limit: Some(0.5),
+            ..settings()
+        },
+    );
+    let mut events = seeder.subscribe();
+    seeder
+        .add(
+            Source::Metainfo(meta.clone()),
+            AddOptions::new(seed_dir.path().into()),
+        )
+        .unwrap();
+    wait_for(&seeder, |s| s.state == TorrentState::Seeding, 20).await;
+    let leech_dir = tempfile::tempdir().unwrap();
+    let leecher = Engine::new(leech_t, settings());
+    let id = leecher
+        .add(
+            Source::Metainfo(meta.clone()),
+            AddOptions::new(leech_dir.path().into()),
+        )
+        .unwrap();
+    leecher
+        .add_peers(id, vec![seed_t.local()], PeerSource::Manual)
+        .await
+        .unwrap();
+    wait_for(&seeder, |s| s.state == TorrentState::Paused, 60).await;
+    assert!(seeder.list()[0].ratio >= 0.5);
+    let mut limit = false;
+    while let Ok(ev) = events.try_recv() {
+        limit |= matches!(ev, EngineEvent::LimitReached { .. });
+    }
+    assert!(limit);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upload_limit_is_respected() {
+    let net = MemoryNetwork::new();
+    let seed_t = net.node(70);
+    let leech_t = net.node(71);
+    let files = vec![("l.bin", data(3_000_000, 4))];
+    let meta = Arc::new(Metainfo::from_bytes(&make_torrent(&files, 64 * 1024, None)).unwrap());
+    let seed_dir = tempfile::tempdir().unwrap();
+    write_files(seed_dir.path(), &files);
+    let seeder = Engine::new(seed_t.clone(), settings());
+    seeder.set_global_limits(0, 200_000);
+    seeder
+        .add(
+            Source::Metainfo(meta.clone()),
+            AddOptions::new(seed_dir.path().into()),
+        )
+        .unwrap();
+    wait_for(&seeder, |s| s.state == TorrentState::Seeding, 20).await;
+    let leech_dir = tempfile::tempdir().unwrap();
+    let leecher = Engine::new(leech_t, settings());
+    let id = leecher
+        .add(
+            Source::Metainfo(meta.clone()),
+            AddOptions::new(leech_dir.path().into()),
+        )
+        .unwrap();
+    leecher
+        .add_peers(id, vec![seed_t.local()], PeerSource::Manual)
+        .await
+        .unwrap();
+    wait_for(&leecher, |s| s.have_bytes > 0, 20).await;
+    let start = tokio::time::Instant::now();
+    let b0 = leecher.list()[0].have_bytes;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let rate = (leecher.list()[0].have_bytes - b0) as f64 / start.elapsed().as_secs_f64();
+    // Pieces land whole (64 KiB), so allow some slack above the 200 KB/s limit.
+    assert!(rate < 200_000.0 * 1.5, "rate {rate}");
+    assert!(rate > 50_000.0, "rate {rate}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recheck_detects_corruption() {
+    let net = MemoryNetwork::new();
+    let files = vec![("c.bin", data(160_000, 5))];
+    let meta = Arc::new(Metainfo::from_bytes(&make_torrent(&files, 16 * 1024, None)).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    write_files(dir.path(), &files);
+    let e = Engine::new(net.node(80), settings());
+    let id = e
+        .add(
+            Source::Metainfo(meta.clone()),
+            AddOptions::new(dir.path().into()),
+        )
+        .unwrap();
+    wait_for(&e, |s| s.state == TorrentState::Seeding, 20).await;
+    // Corrupt one byte in the third piece.
+    let p = dir.path().join("set/c.bin");
+    let mut d = std::fs::read(&p).unwrap();
+    d[40_000] ^= 0xff;
+    std::fs::write(&p, d).unwrap();
+    e.recheck(id).await.unwrap();
+    wait_for(&e, |s| s.state == TorrentState::Downloading, 20).await;
+    let detail = e.detail(id).await.unwrap();
+    let missing = (0..detail.num_pieces)
+        .filter(|i| detail.have[*i as usize / 8] & (0x80 >> (i % 8)) == 0)
+        .collect::<Vec<_>>();
+    assert_eq!(missing, vec![2]);
+}

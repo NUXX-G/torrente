@@ -111,3 +111,22 @@ each section.
 - **Fuzzing**: `cargo-fuzz` targets for bencode, metainfo, wire messages, tracker responses
   (HTTP and UDP), extension messages/magnets, SAM replies/destinations and HTTP requests.
   Plus `proptest` round-trip/no-panic properties in the normal test suite.
+
+## Persistent state (`torrente-core::state`)
+
+- **redb 2** (pure Rust, ACID, single file) instead of SQLite (C dependency, `unsafe` FFI) or
+  `sled` (unmaintained beta). Two tables: torrents (resume records) and a key/value table.
+- **Pluggable `Sealer`**: values (and keys) pass through it, so phase 7 adds encryption
+  without touching callers; with encryption on, keys are keyed hashes and reveal no info-hash.
+- **Saving is a full reconciliation** (`sync_torrents` in one transaction): a removal missed
+  because of a lagging event channel can never leave a stale record of a deleted torrent.
+- **`clear` compacts**, and `wipe` overwrites the file with zeros before deleting it. Both are
+  best effort on SSDs/CoW filesystems; documented, and encryption is the real protection.
+
+## Magnet metadata hardening
+
+- A metadata piece is accepted only from the peer it was requested from; each piece records
+  its supplier. If the assembled info dictionary does not match the info-hash, every supplier
+  is banned for this torrent and the fetch starts over. Requests go only to peers advertising
+  the size being fetched, and a size that makes no progress for 2 minutes is dropped (a lying
+  peer cannot block the fetch forever).

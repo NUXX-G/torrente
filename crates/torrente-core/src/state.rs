@@ -4,7 +4,9 @@
 //! state encryption is on (phase 7). Keys are derived by the sealer too, so an encrypted
 //! database does not reveal info-hashes in its keys.
 
-use std::path::Path;
+use std::collections::HashSet;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use redb::{Database, ReadableTable, TableDefinition};
@@ -53,6 +55,7 @@ impl Sealer for Plain {
 /// The state store. Blocking: call from `spawn_blocking` in async code.
 pub struct State {
     db: Database,
+    path: PathBuf,
     sealer: Arc<dyn Sealer>,
 }
 
@@ -73,6 +76,7 @@ impl State {
         tx.commit().map_err(db)?;
         Ok(State {
             db: database,
+            path: path.to_path_buf(),
             sealer,
         })
     }
@@ -96,6 +100,34 @@ impl State {
         let tx = self.db.begin_write().map_err(db)?;
         {
             let mut t = tx.open_table(TORRENTS).map_err(db)?;
+            for (ih, rec) in records {
+                t.insert(
+                    self.sealer.key(ih).as_slice(),
+                    self.sealer.seal(rec).as_slice(),
+                )
+                .map_err(db)?;
+            }
+        }
+        tx.commit().map_err(db)
+    }
+
+    /// Makes the stored torrents exactly `records`: writes them and deletes every other
+    /// record, in one transaction (so a missed removal can never leave a stale entry).
+    pub fn sync_torrents(&self, records: &[([u8; 20], Vec<u8>)]) -> Result<(), StateError> {
+        let live: HashSet<Vec<u8>> = records.iter().map(|(ih, _)| self.sealer.key(ih)).collect();
+        let tx = self.db.begin_write().map_err(db)?;
+        {
+            let mut t = tx.open_table(TORRENTS).map_err(db)?;
+            let mut stale = Vec::new();
+            for item in t.iter().map_err(db)? {
+                let (k, _) = item.map_err(db)?;
+                if !live.contains(k.value()) {
+                    stale.push(k.value().to_vec());
+                }
+            }
+            for k in stale {
+                t.remove(k.as_slice()).map_err(db)?;
+            }
             for (ih, rec) in records {
                 t.insert(
                     self.sealer.key(ih).as_slice(),
@@ -160,15 +192,52 @@ impl State {
         tx.commit().map_err(db)
     }
 
-    /// Deletes every record (used by `torrente reset` and when history is disabled).
-    pub fn clear(&self) -> Result<(), StateError> {
+    /// Deletes every record and compacts the file so freed pages holding old records are
+    /// released. Pages may still survive on disk (filesystem/SSD behaviour): use [`wipe`]
+    /// for a full reset, and state encryption for real protection.
+    ///
+    /// [`wipe`]: State::wipe
+    pub fn clear(&mut self) -> Result<(), StateError> {
         let tx = self.db.begin_write().map_err(db)?;
         tx.delete_table(TORRENTS).map_err(db)?;
         tx.delete_table(KV).map_err(db)?;
         tx.open_table(TORRENTS).map_err(db)?;
         tx.open_table(KV).map_err(db)?;
-        tx.commit().map_err(db)
+        tx.commit().map_err(db)?;
+        // Compaction may need several passes to move every page.
+        while self.db.compact().map_err(db)? {}
+        Ok(())
     }
+
+    /// Closes the database, overwrites the file with zeros and deletes it
+    /// (`torrente reset`). Best effort: copy-on-write filesystems and SSDs may keep old blocks.
+    pub fn wipe(self) -> Result<(), StateError> {
+        let path = self.path.clone();
+        drop(self);
+        wipe_file(&path)
+    }
+}
+
+/// Overwrites a file with zeros, syncs it and removes it.
+pub fn wipe_file(path: &Path) -> Result<(), StateError> {
+    let len = match std::fs::metadata(path) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    {
+        let mut f = std::fs::OpenOptions::new().write(true).open(path)?;
+        let zeros = vec![0u8; 64 * 1024];
+        let mut left = len;
+        while left > 0 {
+            let n = left.min(zeros.len() as u64) as usize;
+            f.write_all(&zeros[..n])?;
+            left -= n as u64;
+        }
+        f.sync_all()?;
+    }
+    std::fs::remove_file(path)?;
+    Ok(())
 }
 
 fn hex_key(k: &[u8]) -> String {
@@ -190,7 +259,7 @@ mod tests {
                 .unwrap();
             s.put("settings", b"x").unwrap();
         }
-        let s = State::open(&p, Arc::new(Plain)).unwrap();
+        let mut s = State::open(&p, Arc::new(Plain)).unwrap();
         let mut all = s.torrents().unwrap();
         all.sort();
         assert_eq!(all, vec![b"two".to_vec(), b"uno".to_vec()]);
@@ -200,6 +269,21 @@ mod tests {
         s.delete("settings").unwrap();
         assert_eq!(s.get("settings").unwrap(), None);
         s.clear().unwrap();
+        assert!(s.torrents().unwrap().is_empty());
+        s.put_torrent(&[3; 20], b"secret-name").unwrap();
+        s.wipe().unwrap();
+        assert!(!p.exists());
+    }
+
+    #[test]
+    fn sync_removes_stale_records() {
+        let d = tempfile::tempdir().unwrap();
+        let s = State::open(&d.path().join("s.redb"), Arc::new(Plain)).unwrap();
+        s.put_torrents(&[([1; 20], b"a".to_vec()), ([2; 20], b"b".to_vec())])
+            .unwrap();
+        s.sync_torrents(&[([2; 20], b"b2".to_vec())]).unwrap();
+        assert_eq!(s.torrents().unwrap(), vec![b"b2".to_vec()]);
+        s.sync_torrents(&[]).unwrap();
         assert!(s.torrents().unwrap().is_empty());
     }
 }

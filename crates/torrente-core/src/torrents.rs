@@ -91,7 +91,8 @@ pub fn restore(engine: &Engine, state: &State) -> (usize, Vec<String>) {
     (ok, errors)
 }
 
-/// Saves the resume data of every torrent in one transaction.
+/// Saves the resume data of every torrent and deletes records of torrents that are no longer
+/// in the engine, in one transaction.
 pub async fn save_all(engine: &Engine, state: &Arc<State>) -> Result<usize, String> {
     let mut records = Vec::new();
     for id in engine.ids() {
@@ -99,9 +100,12 @@ pub async fn save_all(engine: &Engine, state: &Arc<State>) -> Result<usize, Stri
             records.push((id.0, r.to_bytes()));
         }
     }
+    // A torrent removed while we were collecting must not be written back.
+    let live: std::collections::HashSet<_> = engine.ids().into_iter().map(|i| i.0).collect();
+    records.retain(|(ih, _)| live.contains(ih));
     let n = records.len();
     let st = state.clone();
-    tokio::task::spawn_blocking(move || st.put_torrents(&records))
+    tokio::task::spawn_blocking(move || st.sync_torrents(&records))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
