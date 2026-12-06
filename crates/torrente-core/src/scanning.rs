@@ -130,7 +130,12 @@ pub async fn engines(cfg: &Config, tor: &Tor) -> Vec<Arc<dyn ScanEngine>> {
         };
         for s in online {
             let rpm = engine_config(cfg, s).requests_per_minute;
-            out.push(Arc::new(Online::new(s, api_key(s), conn.clone(), rpm)));
+            out.push(Arc::new(Online::new(
+                s,
+                Arc::new(move || api_key(s)),
+                conn.clone(),
+                rpm,
+            )));
         }
     }
     out

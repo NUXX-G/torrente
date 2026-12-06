@@ -6548,6 +6548,7 @@ dependencies = [
  "torrente-core",
  "torrente-i2pd",
  "torrente-sam",
+ "torrente-scan",
  "torrente-tui",
  "tracing",
  "tracing-subscriber",

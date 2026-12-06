@@ -6,7 +6,10 @@ use anyhow::{anyhow, bail, Result};
 use torrente_core::api::{AddRequest, AddSource, Api, TorrentInfo};
 use torrente_core::{Config, Paths};
 
-use crate::Command;
+use crate::{ApikeyCmd, Command, QuarantineCmd, ScanCmd};
+use torrente_core::api::{QuarantineAction, QuarantineItem};
+use torrente_core::scanning;
+use torrente_scan::online::Service;
 
 pub fn not_running() -> anyhow::Error {
     anyhow!("Torrente is not running. Start it with `torrente` (interface) or `torrente daemon`.")
@@ -179,7 +182,197 @@ pub async fn command(api: &dyn Api, cmd: &Command) -> Result<()> {
             api.shutdown().await?;
             println!("Torrente stopped.");
         }
-        Command::Daemon | Command::Doctor | Command::Update => unreachable!(),
+        Command::Quarantine { action, json } => quarantine(api, action.as_ref(), *json).await?,
+        Command::Daemon
+        | Command::Doctor
+        | Command::Update
+        | Command::Scan { .. }
+        | Command::Apikey { .. } => unreachable!(),
+    }
+    Ok(())
+}
+
+fn pick<'a>(items: &'a [QuarantineItem], target: &str) -> Result<&'a QuarantineItem> {
+    let t = target.to_lowercase();
+    let hits: Vec<&QuarantineItem> = items
+        .iter()
+        .filter(|i| i.id == t || i.id.starts_with(&t) || i.name.to_lowercase().contains(&t))
+        .collect();
+    match hits.as_slice() {
+        [one] => Ok(one),
+        [] => bail!("nothing in quarantine matches {target:?}"),
+        _ => bail!("{target:?} matches several torrents: use more of the id"),
+    }
+}
+
+fn confirm(question: &str) -> bool {
+    use std::io::Write;
+    print!("{question} Type yes to continue: ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).is_ok() && line.trim().eq_ignore_ascii_case("yes")
+}
+
+async fn quarantine(api: &dyn Api, action: Option<&QuarantineCmd>, json: bool) -> Result<()> {
+    let items = api.quarantine().await?;
+    let Some(action) = action else {
+        if json {
+            println!("{}", serde_json::to_string_pretty(&items)?);
+            return Ok(());
+        }
+        if items.is_empty() {
+            println!("Quarantine is empty.");
+        }
+        for i in &items {
+            println!(
+                "{}  {}  [{}]  → {}",
+                &i.id[..8],
+                i.name,
+                i.status,
+                i.destination
+            );
+            if let Some(n) = &i.note {
+                println!("    note: {n}");
+            }
+            for f in &i.files {
+                println!(
+                    "    {:<10} {}  {}{}",
+                    f.verdict.to_uppercase(),
+                    f.path,
+                    human(f.size),
+                    f.detail
+                        .as_deref()
+                        .map(|d| format!("  — {d}"))
+                        .unwrap_or_default()
+                );
+                for (e, v, d) in &f.engines {
+                    if v != "clean" {
+                        println!(
+                            "               {e}: {v}{}",
+                            d.as_deref().map(|d| format!(" ({d})")).unwrap_or_default()
+                        );
+                    }
+                }
+            }
+        }
+        return Ok(());
+    };
+    let (target, act) = match action {
+        QuarantineCmd::Release { target, yes } => {
+            let item = pick(&items, target)?;
+            let bad: Vec<_> = item.files.iter().filter(|f| f.verdict != "clean").collect();
+            for f in &bad {
+                println!("{}: {}", f.path, f.verdict.to_uppercase());
+            }
+            if !yes && !confirm("Release it from quarantine despite the verdict?") {
+                bail!("not released");
+            }
+            (&item.id, QuarantineAction::Release)
+        }
+        QuarantineCmd::Keep { target } => (&pick(&items, target)?.id, QuarantineAction::Keep),
+        QuarantineCmd::Delete { target } => (&pick(&items, target)?.id, QuarantineAction::Delete),
+    };
+    api.quarantine_act(target, act).await?;
+    println!("Done.");
+    Ok(())
+}
+
+fn service(name: &str) -> Result<Service> {
+    Service::from_id(&name.to_lowercase().replace('-', "_")).ok_or_else(|| {
+        anyhow!(
+            "unknown service {name:?}: virustotal, malwarebazaar, hybrid-analysis or metadefender"
+        )
+    })
+}
+
+fn engine_mut(cfg: &mut Config, s: Service) -> &mut torrente_core::config::EngineConfig {
+    match s {
+        Service::VirusTotal => &mut cfg.scan.virustotal,
+        Service::MalwareBazaar => &mut cfg.scan.malwarebazaar,
+        Service::HybridAnalysis => &mut cfg.scan.hybrid_analysis,
+        Service::MetaDefender => &mut cfg.scan.metadefender,
+    }
+}
+
+pub async fn scan(paths: &Paths, mut cfg: Config, action: &ScanCmd) -> Result<()> {
+    let restart = "Restart Torrente (if it is running) for the change to take effect.";
+    match action {
+        ScanCmd::Show => {
+            println!("File-type checks   always on (no network)");
+            let clam = if !cfg.scan.clamav {
+                "disabled".to_owned()
+            } else {
+                match torrente_scan::clamav::ClamAv::detect().await {
+                    Some(c) => format!("on ({:?})", c.access()),
+                    None => format!("not found — {}", torrente_scan::clamav::install_hint()),
+                }
+            };
+            println!("ClamAV             {clam}");
+            println!(
+                "Online lookups go {}",
+                if cfg.scan.direct_connection {
+                    "DIRECT (your IP is visible to the services)"
+                } else {
+                    "through Tor"
+                }
+            );
+            for s in Service::ALL {
+                let e = scanning::engine_config(&cfg, s);
+                let state = match (
+                    e.enabled && e.disclosure_accepted,
+                    scanning::api_key(s).is_some(),
+                ) {
+                    (false, _) => "off",
+                    (true, true) => "on",
+                    (true, false) => "on, but no API key",
+                };
+                println!(
+                    "{:<18} {state}  ({} per minute)",
+                    s.id(),
+                    e.requests_per_minute
+                );
+            }
+        }
+        ScanCmd::Enable { service: name } => {
+            let s = service(name)?;
+            println!("{}\n", scanning::disclosure(s, cfg.scan.direct_connection));
+            if !confirm(&format!("Enable {}?", s.name())) {
+                bail!("not enabled");
+            }
+            let e = engine_mut(&mut cfg, s);
+            e.enabled = true;
+            e.disclosure_accepted = true;
+            cfg.save(&paths.config_file())?;
+            println!("{} enabled.", s.name());
+            if scanning::api_key(s).is_none() {
+                println!("Add its API key with: torrente apikey set {}", s.id());
+            }
+            println!("{restart}");
+        }
+        ScanCmd::Disable { service: name } => {
+            let s = service(name)?;
+            engine_mut(&mut cfg, s).enabled = false;
+            cfg.save(&paths.config_file())?;
+            println!("{} disabled. {restart}", s.name());
+        }
+    }
+    Ok(())
+}
+
+pub fn apikey(action: &ApikeyCmd) -> Result<()> {
+    match action {
+        ApikeyCmd::Set { service: name } => {
+            let s = service(name)?;
+            println!("Get a key at {}", s.key_url());
+            let key = rpassword::prompt_password(format!("{} API key: ", s.name()))?;
+            scanning::set_api_key(s, &key).map_err(|e| anyhow!(e))?;
+            println!("Stored in the system keyring.");
+        }
+        ApikeyCmd::Delete { service: name } => {
+            let s = service(name)?;
+            scanning::delete_api_key(s).map_err(|e| anyhow!(e))?;
+            println!("Deleted.");
+        }
     }
     Ok(())
 }
@@ -252,6 +445,41 @@ pub async fn doctor(paths: &Paths, cfg: &Config, sam: Option<SocketAddr>) {
     );
     let trackers = cfg.bittorrent.trackers.len();
     println!("[ok  ] {trackers} I2P trackers configured, internet trackers are refused");
+    if cfg.scan.clamav {
+        match torrente_scan::clamav::ClamAv::detect().await {
+            Some(c) => println!("[ok  ] ClamAV: {:?}", c.access()),
+            None => println!(
+                "[warn] ClamAV not found: only file-type checks run on downloads.
+       {}",
+                torrente_scan::clamav::install_hint()
+            ),
+        }
+    } else {
+        println!("[info] ClamAV disabled in the configuration");
+    }
+    let online = scanning::online_services(cfg);
+    if online.is_empty() {
+        println!("[info] online hash lookups: none (enable with `torrente scan enable <service>`)");
+    } else {
+        for s in online {
+            let key = scanning::api_key(s).is_some();
+            println!(
+                "[{}] {} lookups {}{}",
+                if key { "ok  " } else { "FAIL" },
+                s.name(),
+                if cfg.scan.direct_connection {
+                    "DIRECT (your IP is visible)"
+                } else {
+                    "via Tor"
+                },
+                if key {
+                    ""
+                } else {
+                    ": no API key (torrente apikey set …)"
+                }
+            );
+        }
+    }
 }
 
 pub fn update() {

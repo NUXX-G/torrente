@@ -349,22 +349,21 @@ fn metadefender(status: u16, json: Option<Value>) -> Verdict {
     }
 }
 
+/// Where an engine gets its API key, read at each lookup (so a key saved later works without
+/// a restart, and the key is not kept in memory between lookups).
+pub type KeySource = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
 /// One online service as a [`ScanEngine`].
 pub struct Online {
     service: Service,
-    key: Option<String>,
+    key: KeySource,
     conn: Arc<dyn Connector>,
     limit: RateLimiter,
 }
 
 impl Online {
-    /// `key = None`: enabled without a key; every lookup reports the missing key.
-    pub fn new(
-        service: Service,
-        key: Option<String>,
-        conn: Arc<dyn Connector>,
-        rpm: u32,
-    ) -> Online {
+    /// When `key` returns `None`, every lookup reports the missing key.
+    pub fn new(service: Service, key: KeySource, conn: Arc<dyn Connector>, rpm: u32) -> Online {
         Online {
             service,
             key,
@@ -384,8 +383,11 @@ impl ScanEngine for Online {
     }
     /// `_path` is deliberately unused: only the hash is looked up.
     async fn scan(&self, _path: &Path, hashes: &Hashes) -> Verdict {
-        let Some(key) = &self.key else {
-            return Verdict::Error("no API key (torrente apikey set ...)".into());
+        let Some(key) = (self.key)() else {
+            return Verdict::Error(format!(
+                "no API key (torrente apikey set {})",
+                self.service.id()
+            ));
         };
         if hashes.sha256.len() != 64 || !hashes.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Verdict::Error("bad hash".into());
@@ -393,7 +395,7 @@ impl ScanEngine for Online {
         self.limit.wait().await;
         match https(
             self.conn.as_ref(),
-            &self.service.request(&hashes.sha256, key),
+            &self.service.request(&hashes.sha256, &key),
         )
         .await
         {
@@ -526,9 +528,14 @@ mod tests {
             sha1: String::new(),
             md5: String::new(),
         };
-        let e = Online::new(Service::VirusTotal, Some("k".into()), Arc::new(Down), 600);
+        let e = Online::new(
+            Service::VirusTotal,
+            Arc::new(|| Some("k".into())),
+            Arc::new(Down),
+            600,
+        );
         assert!(matches!(e.scan(Path::new("x"), &h).await, Verdict::Error(m) if m.contains("tor")));
-        let e = Online::new(Service::VirusTotal, None, Arc::new(Down), 600);
+        let e = Online::new(Service::VirusTotal, Arc::new(|| None), Arc::new(Down), 600);
         assert!(
             matches!(e.scan(Path::new("x"), &h).await, Verdict::Error(m) if m.contains("API key"))
         );

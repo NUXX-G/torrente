@@ -76,7 +76,7 @@ impl ClamAv {
 /// Where to install ClamAV, per system (shown by `doctor` and the interface).
 pub fn install_hint() -> &'static str {
     if cfg!(target_os = "windows") {
-        "Install ClamAV from https://www.clamav.net/downloads (or `winget install Cisco.ClamAV`), run freshclam, then start clamd."
+        "Install ClamAV from https://www.clamav.net/downloads, run freshclam, then start clamd (or keep clamscan.exe in the PATH)."
     } else if cfg!(target_os = "macos") {
         "Install ClamAV with `brew install clamav`, run `freshclam`, then start clamd."
     } else {

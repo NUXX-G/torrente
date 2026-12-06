@@ -69,10 +69,61 @@ pub enum Command {
     },
     /// Stop the running instance (daemon or interface).
     Stop,
+    /// Torrents in quarantine and their antimalware verdicts; release, keep or delete them.
+    Quarantine {
+        #[command(subcommand)]
+        action: Option<QuarantineCmd>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Online antimalware lookups (hashes only, over Tor): enable, disable, show.
+    Scan {
+        #[command(subcommand)]
+        action: ScanCmd,
+    },
+    /// Store or delete an online service's API key (kept in the system keyring).
+    Apikey {
+        #[command(subcommand)]
+        action: ApikeyCmd,
+    },
     /// Diagnose the installation and the I2P connection.
     Doctor,
     /// Check for a new version (manual; never automatic).
     Update,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum QuarantineCmd {
+    /// Move to its destination despite the verdict (asks for confirmation).
+    Release {
+        target: String,
+        /// Do not ask: I have read the verdict and accept the risk.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Keep it in quarantine and stop the alert.
+    Keep { target: String },
+    /// Remove the torrent and delete its files.
+    Delete { target: String },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ScanCmd {
+    /// Show the engines and their state.
+    Show,
+    /// Enable an online service (virustotal, malwarebazaar, hybrid-analysis, metadefender).
+    /// Shows what is sent and to whom first.
+    Enable { service: String },
+    /// Disable an online service.
+    Disable { service: String },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ApikeyCmd {
+    /// Store the key (typed without echo).
+    Set { service: String },
+    /// Delete the stored key.
+    Delete { service: String },
 }
 
 fn load() -> Result<(Paths, Config)> {
@@ -229,6 +280,11 @@ async fn run(cli: Cli) -> Result<()> {
             cli::doctor(&paths, &cfg, cli.sam).await;
         }
         Some(Command::Update) => cli::update(),
+        Some(Command::Scan { action }) => {
+            let (paths, cfg) = load()?;
+            cli::scan(&paths, cfg, action).await?;
+        }
+        Some(Command::Apikey { action }) => cli::apikey(action)?,
         Some(cmd) => {
             let (paths, _) = load()?;
             let client = IpcClient::connect(&paths).map_err(|_| cli::not_running())?;
