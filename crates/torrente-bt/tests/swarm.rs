@@ -75,7 +75,7 @@ async fn wait_for(
                 engine
                     .list()
                     .iter()
-                    .map(|s| (&s.state, s.progress, s.peers))
+                    .map(|s| (&s.state, s.progress, s.peers, s.known_peers))
                     .collect::<Vec<_>>()
             );
         }
@@ -566,4 +566,112 @@ async fn starts_offline_then_switches_transport() {
         .unwrap();
     // Incoming connections reach the seeder through the new transport.
     wait_for(&leecher, |s| s.state == TorrentState::Seeding, 60).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pex_introduces_peers() {
+    let net = MemoryNetwork::new();
+    let b_t = net.node(100);
+    let a_t = net.node(101);
+    let c_t = net.node(102);
+    let files = vec![("x.bin", data(4_000_000, 8))];
+    let meta = Arc::new(Metainfo::from_bytes(&make_torrent(&files, 64 * 1024, None)).unwrap());
+    let fast_pex = || EngineSettings {
+        pex_interval: Duration::from_secs(2),
+        ..settings()
+    };
+    // B seeds slowly so the others are still downloading when PEX runs.
+    let b_dir = tempfile::tempdir().unwrap();
+    write_files(b_dir.path(), &files);
+    let b = Engine::new(b_t.clone(), fast_pex());
+    b.set_global_limits(0, 100_000);
+    b.add(
+        Source::Metainfo(meta.clone()),
+        AddOptions::new(b_dir.path().into()),
+    )
+    .unwrap();
+    wait_for(&b, |s| s.state == TorrentState::Seeding, 20).await;
+    let mut leechers = Vec::new();
+    for t in [&a_t, &c_t] {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(t.clone(), fast_pex());
+        let id = e
+            .add(
+                Source::Metainfo(meta.clone()),
+                AddOptions::new(dir.path().into()),
+            )
+            .unwrap();
+        // Each leecher only knows B.
+        e.add_peers(id, vec![b_t.local()], PeerSource::Manual)
+            .await
+            .unwrap();
+        leechers.push((e, dir));
+    }
+    // A learns C (and C learns A) through B's PEX messages.
+    let a = &leechers[0].0;
+    wait_for(a, |s| s.peers >= 2, 30).await;
+    let d = a.detail(meta.info_hash).await.unwrap();
+    assert!(
+        d.peers.iter().any(|p| p.source == PeerSource::Pex),
+        "{:?}",
+        d.peers.iter().map(|p| p.source).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn private_torrents_ignore_pex() {
+    // Same topology, but the torrent is private: no peer may be learned through PEX.
+    let net = MemoryNetwork::new();
+    let b_t = net.node(110);
+    let a_t = net.node(111);
+    let c_t = net.node(112);
+    let files = vec![("p.bin", data(2_000_000, 9))];
+    let b_dir = tempfile::tempdir().unwrap();
+    write_files(b_dir.path(), &files);
+    let raw = torrente_bt::create::create_torrent(
+        &b_dir.path().join("set"),
+        &torrente_bt::create::CreateOptions {
+            private: true,
+            piece_length: Some(64 * 1024),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let meta = Arc::new(Metainfo::from_bytes(&raw).unwrap());
+    assert!(meta.private);
+    let fast_pex = || EngineSettings {
+        pex_interval: Duration::from_secs(2),
+        ..settings()
+    };
+    let b = Engine::new(b_t.clone(), fast_pex());
+    b.set_global_limits(0, 50_000);
+    b.add(
+        Source::Metainfo(meta.clone()),
+        AddOptions::new(b_dir.path().into()),
+    )
+    .unwrap();
+    wait_for(&b, |s| s.state == TorrentState::Seeding, 20).await;
+    let mut leechers = Vec::new();
+    for t in [&a_t, &c_t] {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(t.clone(), fast_pex());
+        let id = e
+            .add(
+                Source::Metainfo(meta.clone()),
+                AddOptions::new(dir.path().into()),
+            )
+            .unwrap();
+        e.add_peers(id, vec![b_t.local()], PeerSource::Manual)
+            .await
+            .unwrap();
+        leechers.push((e, dir));
+    }
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    for (e, _) in &leechers {
+        let s = &e.list()[0];
+        assert_eq!(
+            s.peers, 1,
+            "private torrent learned peers outside its tracker"
+        );
+    }
 }

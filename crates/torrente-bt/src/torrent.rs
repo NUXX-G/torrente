@@ -29,7 +29,8 @@ const MAX_KNOWN_PEERS: usize = 2000;
 const MAX_CONNECTING: usize = 8;
 const CHOKE_INTERVAL: Duration = Duration::from_secs(10);
 const OPTIMISTIC_INTERVAL: Duration = Duration::from_secs(30);
-const PEX_INTERVAL: Duration = Duration::from_secs(60);
+/// Default interval between PEX messages (BEP 11: at most one per minute).
+pub const PEX_INTERVAL: Duration = Duration::from_secs(60);
 const UPLOAD_SLOTS: usize = 4;
 const ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -243,7 +244,8 @@ pub enum TorrentCmd {
 
 /// Results of helper jobs spawned by the actor.
 enum Internal {
-    Connected(PeerAddr, BoxStream, Handshake),
+    /// A finished handshake; `bool` = we opened the connection.
+    Connected(PeerAddr, BoxStream, Handshake, bool),
     ConnectFailed([u8; 32], String),
     PieceDone(u32, bool, u64),
     CheckDone(Bitfield),
@@ -269,6 +271,7 @@ struct PeerEntry {
     pex_sent: HashSet<[u8; 32]>,
     /// Upload bytes of this connection already added to the torrent meter.
     up_seen: u64,
+    conn: u64,
 }
 
 struct Known {
@@ -428,6 +431,7 @@ struct Actor {
     stopping: bool,
     /// Peers that sent bad data (forged metadata): never contacted again by this torrent.
     banned: HashSet<[u8; 32]>,
+    next_conn: u64,
 }
 
 pub(crate) fn spawn(shared: Arc<EngineShared>, init: Init) -> TorrentHandle {
@@ -523,6 +527,7 @@ pub(crate) fn spawn(shared: Arc<EngineShared>, init: Init) -> TorrentHandle {
         snap_tx,
         stopping: false,
         banned: HashSet::new(),
+        next_conn: 0,
     };
     actor.add_known(init.peers, PeerSource::Magnet);
     match init.meta {
@@ -829,13 +834,38 @@ impl Actor {
         }
     }
 
+    /// Whether a connection with this peer may be set up. A peer we are already connected
+    /// to passes: [`start_peer`](Self::start_peer) decides which of the two survives.
     fn can_accept_peer(&self, key: &[u8; 32]) -> bool {
         let s = self.shared.settings();
         self.active()
             && !self.banned.contains(key)
-            && !self.peers.contains_key(key)
-            && self.peers.len() < s.max_peers_per_torrent
-            && self.shared.global_peers.load(Ordering::Relaxed) < s.max_peers_global
+            && (self.peers.contains_key(key)
+                || (self.peers.len() < s.max_peers_per_torrent
+                    && self.shared.global_peers.load(Ordering::Relaxed) < s.max_peers_global))
+    }
+
+    /// Removes a peer from the actor's state (the connection task is told to close).
+    fn detach_peer(&mut self, key: &[u8; 32], outstanding: &[BlockReq]) -> Option<PeerEntry> {
+        let p = self.peers.remove(key)?;
+        let _ = p.tx.try_send(PeerCmd::Close);
+        self.shared.global_peers.fetch_sub(1, Ordering::Relaxed);
+        if let Some(pm) = self.pm.as_mut() {
+            for r in outstanding.iter().chain(p.outstanding.iter()) {
+                pm.cancel(r);
+            }
+            if let Some(bf) = &p.bitfield {
+                pm.peer_gone(bf);
+            }
+        }
+        if let Some(f) = self.fetch.as_mut() {
+            if f.single_source {
+                f.drop_peer(*key);
+            } else {
+                f.requested.retain(|_, (_, k)| k != key);
+            }
+        }
+        Some(p)
     }
 
     fn incoming(&mut self, mut stream: BoxStream, addr: PeerAddr, hs: Handshake) {
@@ -851,7 +881,7 @@ impl Actor {
                 .await
                 .is_ok()
             {
-                let _ = tx.send(Internal::Connected(addr, stream, hs));
+                let _ = tx.send(Internal::Connected(addr, stream, hs, false));
             }
         });
         self.add_known(Vec::new(), PeerSource::Incoming);
@@ -859,14 +889,29 @@ impl Actor {
 
     fn start_peer(&mut self, addr: PeerAddr, stream: BoxStream, hs: Handshake, outgoing: bool) {
         let key = addr.hash();
-        if self.peers.contains_key(&key) || !self.active() {
+        if !self.active() {
             return;
         }
+        if let Some(existing) = self.peers.get(&key) {
+            // Two connections with the same peer (both dialled at once). Both sides keep the
+            // one opened by the peer with the lower destination hash, so they agree.
+            let me = self.shared.transport().local().hash();
+            let preferred_outgoing = me < key;
+            let new_ok = outgoing == preferred_outgoing;
+            let old_ok = existing.outgoing == preferred_outgoing;
+            if !new_ok || old_ok {
+                return; // the new stream is dropped
+            }
+            self.detach_peer(&key, &[]);
+        }
+        self.next_conn += 1;
+        let conn = self.next_conn;
         let s = self.shared.settings();
         let (tx, rx) = mpsc::channel(256);
         let stats = Arc::new(PeerStats::default());
         let ctx = PeerCtx {
             key,
+            conn,
             info_hash: self.id,
             events: self.peer_tx.clone(),
             online: self.shared.online.clone(),
@@ -923,16 +968,18 @@ impl Actor {
                 connected_at: Instant::now(),
                 pex_sent: HashSet::new(),
                 up_seen: 0,
+                conn,
             },
         );
     }
 
     fn handle_internal(&mut self, i: Internal) {
         match i {
-            Internal::Connected(addr, stream, hs) => {
-                self.connecting.remove(&addr.hash());
+            Internal::Connected(addr, stream, hs, outgoing) => {
+                if outgoing {
+                    self.connecting.remove(&addr.hash());
+                }
                 if self.can_accept_peer(&addr.hash()) {
-                    let outgoing = self.known.contains_key(&addr.hash());
                     self.start_peer(addr, stream, hs, outgoing);
                 }
             }
@@ -1097,18 +1144,17 @@ impl Actor {
                 }
             }
             PeerEvent::Closed {
-                key, outstanding, ..
+                key,
+                conn,
+                outstanding,
+                ..
             } => {
-                if let Some(p) = self.peers.remove(&key) {
-                    self.shared.global_peers.fetch_sub(1, Ordering::Relaxed);
-                    if let Some(pm) = self.pm.as_mut() {
-                        for r in outstanding.iter().chain(p.outstanding.iter()) {
-                            pm.cancel(r);
-                        }
-                        if let Some(bf) = &p.bitfield {
-                            pm.peer_gone(bf);
-                        }
-                    }
+                if self.peers.get(&key).is_some_and(|p| p.conn != conn) {
+                    // The end of a connection that was already replaced (its requests were
+                    // released when it was detached).
+                    return;
+                }
+                if let Some(p) = self.detach_peer(&key, &outstanding) {
                     if let Some(k) = self.known.get_mut(&key) {
                         // Short-lived connections get a back-off before retrying.
                         let lived = p.connected_at.elapsed();
@@ -1116,13 +1162,6 @@ impl Actor {
                             k.failures += 1;
                         }
                         k.next_try = Instant::now() + Duration::from_secs(60);
-                    }
-                    if let Some(f) = self.fetch.as_mut() {
-                        if f.single_source {
-                            f.drop_peer(key);
-                        } else {
-                            f.requested.retain(|_, (_, k)| *k != key);
-                        }
                     }
                 }
             }
@@ -1435,7 +1474,7 @@ impl Actor {
             }
             self.connect_more();
             self.announce_due();
-            if now.duration_since(self.last_pex) >= PEX_INTERVAL {
+            if now.duration_since(self.last_pex) >= self.shared.settings().pex_interval {
                 self.last_pex = now;
                 self.send_pex();
             }
@@ -1572,7 +1611,7 @@ impl Actor {
                 }
                 .await;
                 let _ = match res {
-                    Ok((s, hs)) => tx.send(Internal::Connected(addr, s, hs)),
+                    Ok((s, hs)) => tx.send(Internal::Connected(addr, s, hs, true)),
                     Err(e) => tx.send(Internal::ConnectFailed(key, e.to_string())),
                 };
             });

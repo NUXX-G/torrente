@@ -23,6 +23,7 @@ pub fn engine_settings(cfg: &Config) -> EngineSettings {
         max_active_downloads: bt.max_active_downloads.max(1) as usize,
         max_active_uploads: bt.max_active_uploads.max(1) as usize,
         pex: bt.pex,
+        pex_interval: torrente_bt::torrent::PEX_INTERVAL,
         dht_port: None,
         ratio_limit: bt.ratio_limit,
         seed_time_limit: bt

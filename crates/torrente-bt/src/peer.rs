@@ -104,6 +104,9 @@ pub enum PeerEvent {
     DhtPort([u8; 32], u16),
     Closed {
         key: [u8; 32],
+        /// Connection id, so the end of a replaced connection is not mistaken for the
+        /// connection that replaced it.
+        conn: u64,
         reason: String,
         outstanding: Vec<BlockReq>,
     },
@@ -112,6 +115,7 @@ pub enum PeerEvent {
 /// Everything a peer task needs.
 pub struct PeerCtx {
     pub key: [u8; 32],
+    pub conn: u64,
     pub info_hash: InfoHash,
     pub events: mpsc::Sender<PeerEvent>,
     pub online: watch::Receiver<bool>,
@@ -423,6 +427,7 @@ pub async fn run(
         .events
         .send(PeerEvent::Closed {
             key,
+            conn: ctx.conn,
             reason,
             outstanding,
         })

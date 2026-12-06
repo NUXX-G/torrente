@@ -45,6 +45,8 @@ pub struct EngineSettings {
     pub max_active_downloads: usize,
     pub max_active_uploads: usize,
     pub pex: bool,
+    /// How often PEX messages are sent (60 s; shorter only in tests).
+    pub pex_interval: Duration,
     /// Our I2P DHT query port, when the DHT runs.
     pub dht_port: Option<u16>,
     pub ratio_limit: Option<f64>,
@@ -65,6 +67,7 @@ impl Default for EngineSettings {
             max_active_downloads: 3,
             max_active_uploads: 5,
             pex: true,
+            pex_interval: crate::torrent::PEX_INTERVAL,
             dht_port: None,
             ratio_limit: None,
             seed_time_limit: None,
