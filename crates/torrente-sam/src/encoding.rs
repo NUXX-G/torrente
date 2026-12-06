@@ -30,7 +30,7 @@ pub fn i2p_b64_encode(data: &[u8]) -> String {
 pub fn i2p_b64_decode(s: &str) -> Result<Vec<u8>> {
     let s = s.trim();
     let mut owned;
-    let input = if s.len() % 4 != 0 {
+    let input = if !s.len().is_multiple_of(4) {
         owned = s.to_owned();
         while owned.len() % 4 != 0 {
             owned.push('=');

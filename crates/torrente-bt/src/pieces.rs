@@ -476,7 +476,7 @@ impl PieceManager {
 
     /// Stores a received block.
     pub fn on_block(&mut self, piece: u32, offset: u32, data: &[u8]) -> BlockResult {
-        if piece >= self.num_pieces || offset % BLOCK_SIZE != 0 {
+        if piece >= self.num_pieces || !offset.is_multiple_of(BLOCK_SIZE) {
             return BlockResult::Unexpected;
         }
         let b = offset / BLOCK_SIZE;

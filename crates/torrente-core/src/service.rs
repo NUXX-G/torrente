@@ -60,6 +60,8 @@ pub struct Service {
     engine: Engine,
     state: Arc<State>,
     quarantine: Arc<Quarantine>,
+    /// Tor for online hash lookups (started on first use).
+    tor: torrente_tor::Tor,
     router: Mutex<Option<RouterManager>>,
     router_state: watch::Sender<RouterState>,
     session: Mutex<SessionInfo>,
@@ -146,7 +148,8 @@ impl Service {
         );
         // Engines first: torrents that completed while we were stopped are analysed as soon
         // as the quarantine task starts.
-        quarantine.set_engines(scan_engines(&cfg).await);
+        let tor = torrente_tor::Tor::new(paths.tor_dir());
+        quarantine.set_engines(crate::scanning::engines(&cfg, &tor).await);
         if !cfg.privacy.keep_history {
             quarantine.set_cache(false);
         }
@@ -158,6 +161,7 @@ impl Service {
             engine,
             state,
             quarantine,
+            tor,
             router: Mutex::new(None),
             router_state: watch::channel(RouterState::Starting).0,
             session: Mutex::new(SessionInfo::default()),
@@ -490,32 +494,6 @@ impl Service {
     }
 }
 
-/// Antimalware engines enabled in the configuration and available on this system.
-pub async fn scan_engines(cfg: &Config) -> Vec<Arc<dyn torrente_scan::ScanEngine>> {
-    use torrente_scan::clamav::{ClamAccess, ClamAv};
-    let mut out: Vec<Arc<dyn torrente_scan::ScanEngine>> = Vec::new();
-    if cfg.scan.clamav {
-        let configured = cfg
-            .scan
-            .clamd_tcp
-            .as_deref()
-            .and_then(|a| a.parse::<std::net::SocketAddr>().ok())
-            .filter(|a| a.ip().is_loopback());
-        let clam = match configured {
-            Some(a) => Some(ClamAv::new(ClamAccess::Tcp(a))),
-            None => ClamAv::detect().await,
-        };
-        match clam {
-            Some(c) => out.push(Arc::new(c)),
-            None => tracing::info!(
-                "ClamAV not found; only file-type checks will run. {}",
-                torrente_scan::clamav::install_hint()
-            ),
-        }
-    }
-    out
-}
-
 #[async_trait]
 impl Api for Service {
     async fn status(&self) -> ApiResult<Status> {
@@ -584,7 +562,9 @@ impl Api for Service {
                     });
                 (n > 0).then(|| sum / n)
             },
-            tor: None,
+            tor: (!crate::scanning::online_services(&cfg).is_empty()
+                && !cfg.scan.direct_connection)
+                .then(|| self.tor.status().to_string()),
             session_uptime_secs: info.since.map(|t| t.elapsed().as_secs()),
         })
     }

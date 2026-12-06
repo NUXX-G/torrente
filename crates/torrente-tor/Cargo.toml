@@ -8,3 +8,8 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+arti-client.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tor-rtcompat.workspace = true

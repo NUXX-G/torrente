@@ -6,7 +6,15 @@ all-features = false
 [advisories]
 version = 2
 yanked = "deny"
-ignore = []
+# Only through arti (torrente-tor). Reviewed 2026-12; see DECISIONS.md "Tor (arti)".
+ignore = [
+    { id = "RUSTSEC-2023-0071", reason = "rsa (Marvin): arti only verifies relay signatures with public keys; the attack needs private-key decryption. No fixed release." },
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 timing: lockfile-only via elliptic-curve, not compiled into Torrente (cargo tree has no path)." },
+    { id = "RUSTSEC-2024-0436", reason = "paste unmaintained (proc-macro, build time only), via arti." },
+    { id = "RUSTSEC-2026-0542", reason = "humantime unmaintained, no vulnerability, via arti." },
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained notice, lockfile-only via serde_with (arti)." },
+    { id = "RUSTSEC-2025-0141", reason = "bincode unmaintained, lockfile-only via typed-index-collections (arti)." },
+]
 
 [licenses]
 version = 2

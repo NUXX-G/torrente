@@ -123,7 +123,7 @@ pub fn encode_nodes(nodes: &[([u8; 20], [u8; 32], u16)]) -> Vec<u8> {
 }
 
 pub fn decode_nodes(b: &[u8]) -> Vec<([u8; 20], [u8; 32], u16)> {
-    if b.len() % COMPACT_NODE != 0 {
+    if !b.len().is_multiple_of(COMPACT_NODE) {
         return Vec::new();
     }
     b.chunks_exact(COMPACT_NODE)

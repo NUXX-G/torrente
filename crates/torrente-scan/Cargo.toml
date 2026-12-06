@@ -19,6 +19,10 @@ hex.workspace = true
 infer.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+torrente-http.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

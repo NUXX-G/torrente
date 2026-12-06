@@ -1,0 +1,10 @@
+# Same justified exceptions as deny.toml (all come through arti / torrente-tor).
+[advisories]
+ignore = [
+    "RUSTSEC-2023-0071", # rsa Marvin: arti uses RSA public-key verification only
+    "RUSTSEC-2026-0387", # crypto-bigint 0.5: lockfile-only, not compiled in
+    "RUSTSEC-2024-0436", # paste unmaintained (build-time proc-macro)
+    "RUSTSEC-2026-0542", # humantime unmaintained
+    "RUSTSEC-2026-0543", # chrono unmaintained notice, lockfile-only
+    "RUSTSEC-2025-0141", # bincode unmaintained, lockfile-only
+]
