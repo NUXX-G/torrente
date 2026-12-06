@@ -32,7 +32,11 @@ impl ClamAv {
         ClamAv { access }
     }
 
-    /// Finds a running clamd or an installed clamscan.
+    /// Finds a running clamd (on a trusted Unix socket) or an installed clamscan.
+    ///
+    /// clamd over loopback TCP is never auto-detected: any local user could listen on that
+    /// port, answer "OK" for everything and receive the files. Use [`ClamAccess::Tcp`] only
+    /// when the user configured it (`scan.clamd_tcp`).
     pub async fn detect() -> Option<ClamAv> {
         #[cfg(unix)]
         for s in [
@@ -42,22 +46,26 @@ impl ClamAv {
             "/run/clamd.scan/clamd.sock",
             "/opt/homebrew/var/run/clamav/clamd.sock",
             "/usr/local/var/run/clamav/clamd.sock",
-            "/tmp/clamd.socket",
         ] {
             let p = PathBuf::from(s);
-            if p.exists() && ping_unix(&p).await {
+            if p.exists() && trusted_socket(&p) && ping_unix(&p).await {
                 return Some(ClamAv::new(ClamAccess::Socket(p)));
             }
         }
-        let tcp: std::net::SocketAddr = ([127, 0, 0, 1], 3310).into();
-        if let Ok(Ok(mut s)) =
-            tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(tcp)).await
-        {
-            if ping(&mut s).await {
-                return Some(ClamAv::new(ClamAccess::Tcp(tcp)));
-            }
-        }
         find_clamscan().map(|p| ClamAv::new(ClamAccess::Command(p)))
+    }
+
+    /// Whether clamd answers (or clamscan exists). Used by `torrente doctor`.
+    pub async fn reachable(&self) -> bool {
+        match &self.access {
+            #[cfg(unix)]
+            ClamAccess::Socket(p) => ping_unix(p).await,
+            ClamAccess::Tcp(a) => match tokio::net::TcpStream::connect(a).await {
+                Ok(mut s) => ping(&mut s).await,
+                Err(_) => false,
+            },
+            ClamAccess::Command(p) => p.is_file(),
+        }
     }
 
     pub fn access(&self) -> &ClamAccess {
@@ -89,6 +97,20 @@ fn find_clamscan() -> Option<PathBuf> {
         dirs.push(PathBuf::from(r"C:\Program Files\ClamAV"));
     }
     dirs.into_iter().map(|d| d.join(exe)).find(|p| p.is_file())
+}
+
+/// A socket we may trust: its directory is not writable by everyone (so nobody else could
+/// have planted it) and it belongs to root or to the directory's owner (the clamav user).
+#[cfg(unix)]
+fn trusted_socket(p: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(sock), Some(Ok(dir))) = (
+        std::fs::symlink_metadata(p),
+        p.parent().map(std::fs::metadata),
+    ) else {
+        return false;
+    };
+    dir.mode() & 0o002 == 0 && (sock.uid() == 0 || sock.uid() == dir.uid())
 }
 
 async fn ping<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S) -> bool {
@@ -154,9 +176,14 @@ pub async fn instream<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, path: &Path)
 }
 
 /// `stream: OK`, `stream: <Signature> FOUND`, or `... ERROR`.
+///
+/// Content beyond ClamAV's size limits is not analysed: that is UNKNOWN, never CLEAN
+/// (`Heuristics.Limits.Exceeded` with `--alert-exceeds-max`, or clamd's stream limit).
 pub fn parse_reply(r: &str) -> Verdict {
     let body = r.split_once(": ").map(|(_, b)| b).unwrap_or(r);
-    if body == "OK" {
+    if body.contains("Limits.Exceeded") || body.contains("size limit exceeded") {
+        Verdict::Unknown
+    } else if body == "OK" {
         Verdict::Clean
     } else if let Some(sig) = body.strip_suffix(" FOUND") {
         Verdict::Malicious(sig.chars().take(120).collect())
@@ -193,6 +220,8 @@ impl ScanEngine for ClamAv {
                     tokio::process::Command::new(exe)
                         .arg("--no-summary")
                         .arg("--stdout")
+                        // Report (instead of silently skipping) what exceeds the limits.
+                        .arg("--alert-exceeds-max=yes")
                         .arg("--")
                         .arg(path)
                         .kill_on_drop(true)
@@ -208,7 +237,7 @@ impl ScanEngine for ClamAv {
                             let text = String::from_utf8_lossy(&o.stdout);
                             let line = text.lines().find(|l| l.ends_with(" FOUND")).unwrap_or("");
                             match parse_reply(line) {
-                                v @ Verdict::Malicious(_) => v,
+                                v @ (Verdict::Malicious(_) | Verdict::Unknown) => v,
                                 _ => Verdict::Malicious("ClamAV detection".into()),
                             }
                         }
@@ -238,8 +267,17 @@ mod tests {
             parse_reply("stream: Win.Test.EICAR_HDB-1 FOUND"),
             Verdict::Malicious("Win.Test.EICAR_HDB-1".into())
         );
-        assert!(matches!(
+        // Too big to analyse: unknown, not clean, not an error.
+        assert_eq!(
             parse_reply("INSTREAM size limit exceeded. ERROR"),
+            Verdict::Unknown
+        );
+        assert_eq!(
+            parse_reply("/x/film.mkv: Heuristics.Limits.Exceeded.MaxFileSize FOUND"),
+            Verdict::Unknown
+        );
+        assert!(matches!(
+            parse_reply("stream: Can't allocate memory ERROR"),
             Verdict::Error(_)
         ));
     }

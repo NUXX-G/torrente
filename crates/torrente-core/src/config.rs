@@ -333,6 +333,9 @@ impl Default for EngineConfig {
 pub struct Scan {
     /// Local ClamAV, used when installed.
     pub clamav: bool,
+    /// clamd on loopback TCP (e.g. "127.0.0.1:3310"). Never auto-detected: another local
+    /// user could listen there. Unix sockets and clamscan are found automatically.
+    pub clamd_tcp: Option<String>,
     /// UNKNOWN verdicts need confirmation before leaving quarantine.
     pub confirm_unknown: bool,
     /// Online lookups go over Tor. Direct mode reveals your IP: explicit opt-in.
@@ -347,6 +350,7 @@ impl Default for Scan {
     fn default() -> Self {
         Scan {
             clamav: true,
+            clamd_tcp: None,
             confirm_unknown: false,
             direct_connection: false,
             virustotal: EngineConfig::off(4),
