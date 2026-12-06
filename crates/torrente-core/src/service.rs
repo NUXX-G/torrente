@@ -1,0 +1,628 @@
+//! The Torrente service: router, I2P session supervisor, BitTorrent engine and state.
+//!
+//! The engine starts on an [`OfflineTransport`], so the kill switch holds every torrent until a
+//! SAM session exists. The supervisor creates one long-lived session, hands its transport to
+//! the engine, and when the session dies swaps the offline transport back in (all traffic
+//! stops at once) and reconnects with back-off.
+
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use tokio::sync::watch;
+use torrente_bt::{
+    AddOptions, Engine, InfoHash, Magnet, Metainfo, OfflineTransport, SamTransport, Source,
+    TorrentState,
+};
+use torrente_i2pd::{sam_available, sam_help, RouterConfig, RouterManager, RouterMode};
+use torrente_sam::{SamConfig, Session, SessionOptions, SessionStyle, TunnelSettings};
+
+use crate::api::{
+    AddRequest, AddSource, Api, ApiError, ApiResult, Detail, Priority, RouterState, Status,
+    TorrentInfo,
+};
+use crate::config::{Config, IdentityMode, RouterKind, TunnelProfile};
+use crate::paths::Paths;
+use crate::state::{Plain, Sealer, State};
+use crate::torrents;
+
+const IDENTITY_KEY: &str = "identity.private_key";
+
+/// Start-up options that are not part of the configuration file.
+#[derive(Debug, Clone, Default)]
+pub struct ServiceOptions {
+    /// Use this SAM bridge directly (no router management). For tests and `--sam`.
+    pub sam_override: Option<SamConfig>,
+    /// Sealer for the state store (encryption, phase 7). Plain when `None`.
+    pub sealer: Option<Arc<dyn SealerDebug>>,
+}
+
+/// `Sealer` that can live in a `Debug` struct.
+pub trait SealerDebug: Sealer + std::fmt::Debug {}
+impl<T: Sealer + std::fmt::Debug> SealerDebug for T {}
+
+#[derive(Debug, Clone, Default)]
+struct SessionInfo {
+    address: Option<String>,
+    since: Option<Instant>,
+    error: Option<String>,
+}
+
+pub struct Service {
+    paths: Paths,
+    cfg: RwLock<Config>,
+    engine: Engine,
+    state: Arc<State>,
+    router: Mutex<Option<RouterManager>>,
+    router_state: watch::Sender<RouterState>,
+    session: Mutex<SessionInfo>,
+    current: Mutex<Option<Session>>,
+    shutdown_tx: watch::Sender<bool>,
+    sam_override: Option<SamConfig>,
+}
+
+impl std::fmt::Debug for Service {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Service").finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ServiceError {
+    #[error("state: {0}")]
+    State(#[from] crate::state::StateError),
+    #[error("{0}")]
+    Other(String),
+}
+
+fn tunnel_settings(cfg: &Config) -> TunnelSettings {
+    let (hops, quantity) = cfg.privacy.tunnel_shape();
+    TunnelSettings {
+        inbound_length: hops,
+        outbound_length: hops,
+        inbound_quantity: quantity,
+        outbound_quantity: quantity,
+    }
+}
+
+pub fn profile_name(p: TunnelProfile) -> &'static str {
+    match p {
+        TunnelProfile::Max => "max",
+        TunnelProfile::Balanced => "balanced",
+        TunnelProfile::Fast => "fast",
+        TunnelProfile::Custom => "custom",
+    }
+}
+
+fn parse_id(id: &str) -> ApiResult<InfoHash> {
+    InfoHash::from_hex(id).ok_or_else(|| ApiError("invalid torrent id".into()))
+}
+
+impl Service {
+    /// Opens the state, starts the engine (kill switch engaged), restores torrents and starts
+    /// the router/session supervisor.
+    pub async fn start(
+        paths: Paths,
+        cfg: Config,
+        opts: ServiceOptions,
+    ) -> Result<Arc<Service>, ServiceError> {
+        let sealer: Arc<dyn Sealer> = match opts.sealer {
+            Some(s) => s,
+            None => Arc::new(Plain),
+        };
+        let db_path = paths.state_db();
+        let state = Arc::new(
+            tokio::task::spawn_blocking(move || State::open(&db_path, sealer))
+                .await
+                .map_err(|e| ServiceError::Other(e.to_string()))??,
+        );
+        let engine = Engine::new(OfflineTransport::new(), torrents::engine_settings(&cfg));
+        let (down, up) = torrents::global_limits(&cfg);
+        engine.set_global_limits(down, up);
+        let (restored, errors) = torrents::restore(&engine, &state);
+        if !errors.is_empty() {
+            tracing::warn!(
+                restored,
+                failed = errors.len(),
+                "some torrents could not be restored"
+            );
+        }
+        torrents::spawn_autosave(engine.clone(), state.clone(), Duration::from_secs(60));
+        let (shutdown_tx, _) = watch::channel(false);
+        let svc = Arc::new(Service {
+            paths,
+            cfg: RwLock::new(cfg),
+            engine,
+            state,
+            router: Mutex::new(None),
+            router_state: watch::channel(RouterState::Starting).0,
+            session: Mutex::new(SessionInfo::default()),
+            current: Mutex::new(None),
+            shutdown_tx,
+            sam_override: opts.sam_override,
+        });
+        tokio::spawn(svc.clone().supervise());
+        Ok(svc)
+    }
+
+    pub fn engine(&self) -> &Engine {
+        &self.engine
+    }
+
+    pub fn config(&self) -> Config {
+        self.cfg.read().expect("cfg").clone()
+    }
+
+    pub fn paths(&self) -> &Paths {
+        &self.paths
+    }
+
+    /// Router/session state changes (for the TUI to redraw promptly).
+    pub fn router_state(&self) -> watch::Receiver<RouterState> {
+        self.router_state.subscribe()
+    }
+
+    fn set_router_state(&self, s: RouterState) {
+        self.router_state.send_if_modified(|cur| {
+            let changed = *cur != s;
+            *cur = s;
+            changed
+        });
+    }
+
+    fn set_error(&self, e: Option<String>) {
+        self.session.lock().expect("session").error = e;
+    }
+
+    fn stopping(&self) -> bool {
+        *self.shutdown_tx.borrow()
+    }
+
+    /// SAM endpoint to use, starting the bundled router when needed.
+    async fn ensure_router(&self) -> Result<SamConfig, String> {
+        if let Some(sam) = &self.sam_override {
+            return Ok(sam.clone());
+        }
+        if let Some(r) = self.router.lock().expect("router").clone() {
+            return Ok(r.sam_config());
+        }
+        let cfg = self.config();
+        let mut rc = RouterConfig::new(self.paths.router_dir());
+        rc.binary = cfg.router.binary.clone();
+        rc.sam_port = cfg.router.sam_port;
+        rc.sam_udp_port = cfg.router.sam_udp_port;
+        rc.bandwidth_kbps = cfg.router.bandwidth_kbps;
+        rc.share_percent = cfg.router.share_percent;
+        rc.upnp = cfg.router.upnp;
+        let manager = match cfg.router.kind {
+            RouterKind::External => Ok(RouterManager::external(rc)),
+            RouterKind::Bundled => RouterManager::start(rc, cfg.router.use_existing).await,
+        };
+        match manager {
+            Ok(m) => {
+                let sam = m.sam_config();
+                *self.router.lock().expect("router") = Some(m);
+                Ok(sam)
+            }
+            Err(e) => Err(format!("{e}\n\n{}", sam_help(cfg.router.sam_port))),
+        }
+    }
+
+    fn session_options(&self) -> ApiResult<SessionOptions> {
+        let cfg = self.config();
+        let private_key = match cfg.privacy.identity {
+            IdentityMode::Ephemeral => None,
+            IdentityMode::Persistent => self
+                .state
+                .get(IDENTITY_KEY)
+                .map_err(ApiError::new)?
+                .and_then(|k| String::from_utf8(k).ok()),
+        };
+        Ok(SessionOptions {
+            style: SessionStyle::Stream,
+            private_key,
+            tunnels: tunnel_settings(&cfg),
+            ..SessionOptions::default()
+        })
+    }
+
+    /// Keeps one SAM session alive for as long as the service runs.
+    async fn supervise(self: Arc<Self>) {
+        let mut shutdown = self.shutdown_tx.subscribe();
+        let mut backoff = Duration::from_secs(2);
+        while !self.stopping() {
+            let sam = match self.ensure_router().await {
+                Ok(s) => s,
+                Err(e) => {
+                    self.set_router_state(RouterState::Down);
+                    self.set_error(Some(e));
+                    self.wait(&mut shutdown, Duration::from_secs(30)).await;
+                    continue;
+                }
+            };
+            // Wait for the bridge to answer.
+            if !sam_available(&sam).await {
+                let starting = self
+                    .router
+                    .lock()
+                    .expect("router")
+                    .as_ref()
+                    .is_some_and(|r| *r.mode() == RouterMode::Bundled)
+                    && self.session.lock().expect("session").since.is_none();
+                self.set_router_state(if starting {
+                    RouterState::Starting
+                } else {
+                    RouterState::Down
+                });
+                if !starting {
+                    self.set_error(Some(sam_help(sam.tcp_port)));
+                }
+                self.wait(&mut shutdown, backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+                continue;
+            }
+            self.set_router_state(RouterState::Integrating);
+            let opts = match self.session_options() {
+                Ok(o) => o,
+                Err(e) => {
+                    self.set_error(Some(e.0));
+                    self.wait(&mut shutdown, backoff).await;
+                    continue;
+                }
+            };
+            let created = tokio::select! {
+                r = Session::create(sam.clone(), opts) => r,
+                _ = shutdown.changed() => break,
+            };
+            let session = match created {
+                Ok(s) => s,
+                Err(e) => {
+                    self.set_error(Some(format!("I2P session: {e}")));
+                    self.wait(&mut shutdown, backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(60));
+                    continue;
+                }
+            };
+            backoff = Duration::from_secs(2);
+            if self.config().privacy.identity == IdentityMode::Persistent {
+                let key = session.private_key().as_b64().as_bytes().to_vec();
+                let _ = self.state.put(IDENTITY_KEY, &key);
+            }
+            {
+                let mut info = self.session.lock().expect("session");
+                info.address = Some(session.destination().b32());
+                info.since = Some(Instant::now());
+                info.error = None;
+            }
+            *self.current.lock().expect("current") = Some(session.clone());
+            self.engine
+                .set_transport(SamTransport::new(session.clone(), 4));
+            self.set_router_state(RouterState::Ready);
+            if let Some(r) = self.router.lock().expect("router").as_ref() {
+                r.set_status(torrente_i2pd::RouterStatus::Ready);
+            }
+            // Hold until the session dies (kill switch) or we stop.
+            let mut st = session.state();
+            tokio::select! {
+                _ = st.wait_for(|s| *s != torrente_sam::SessionState::Ready) => {}
+                _ = shutdown.changed() => {}
+            }
+            // Kill switch: no transport until a new session exists.
+            self.engine.set_transport(OfflineTransport::new());
+            *self.current.lock().expect("current") = None;
+            session.close().await;
+            {
+                let mut info = self.session.lock().expect("session");
+                info.address = None;
+                info.since = None;
+            }
+            if !self.stopping() {
+                self.set_router_state(RouterState::Down);
+                self.set_error(Some("the I2P session was lost; reconnecting".into()));
+            }
+        }
+    }
+
+    async fn wait(&self, shutdown: &mut watch::Receiver<bool>, d: Duration) {
+        let _ = tokio::time::timeout(d, shutdown.changed()).await;
+    }
+
+    fn add_inner(&self, req: AddRequest) -> ApiResult<String> {
+        let cfg = self.config();
+        let source = match req.source {
+            AddSource::Magnet(m) => Source::Magnet(Magnet::parse(&m).map_err(ApiError::new)?),
+            AddSource::Torrent(bytes) => Source::Metainfo(Arc::new(
+                Metainfo::from_bytes(&bytes).map_err(ApiError::new)?,
+            )),
+        };
+        let save_dir = req
+            .save_dir
+            .or(cfg.paths.download_dir.clone())
+            .unwrap_or_else(Paths::default_download_dir);
+        let mut opts = AddOptions::new(save_dir);
+        opts.paused = req.paused;
+        opts.sequential = req
+            .sequential
+            .unwrap_or(cfg.bittorrent.sequential_by_default);
+        let id = self.engine.add(source, opts).map_err(ApiError::new)?;
+        Ok(id.to_hex())
+    }
+}
+
+#[async_trait]
+impl Api for Service {
+    async fn status(&self) -> ApiResult<Status> {
+        let cfg = self.config();
+        let list = self.engine.list();
+        let info = self.session.lock().expect("session").clone();
+        let (down_limit, up_limit) = self.engine.global_limits();
+        let router_mode = match (
+            &self.sam_override,
+            self.router.lock().expect("router").as_ref(),
+        ) {
+            (Some(_), _) => "external",
+            (None, Some(r)) if *r.mode() == RouterMode::Bundled => "bundled",
+            (None, Some(_)) => "external",
+            (None, None) => match cfg.router.kind {
+                RouterKind::Bundled => "bundled",
+                RouterKind::External => "external",
+            },
+        };
+        Ok(Status {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            router: *self.router_state.borrow(),
+            router_mode: router_mode.into(),
+            router_error: info.error,
+            kill_switch_engaged: !*self.engine.online().borrow(),
+            tunnel_profile: profile_name(cfg.privacy.tunnel_profile).into(),
+            hops: {
+                let (h, q) = cfg.privacy.tunnel_shape();
+                (h, q)
+            },
+            identity: match cfg.privacy.identity {
+                IdentityMode::Ephemeral => "ephemeral".into(),
+                IdentityMode::Persistent => "persistent".into(),
+            },
+            address: info.address,
+            down_rate: list.iter().map(|s| s.down_rate).sum(),
+            up_rate: list.iter().map(|s| s.up_rate).sum(),
+            down_limit,
+            up_limit,
+            torrents: list.len(),
+            active: list
+                .iter()
+                .filter(|s| matches!(s.state, TorrentState::Downloading | TorrentState::Seeding))
+                .count(),
+            tor: None,
+            session_uptime_secs: info.since.map(|t| t.elapsed().as_secs()),
+        })
+    }
+
+    async fn list(&self) -> ApiResult<Vec<TorrentInfo>> {
+        Ok(self.engine.list().iter().map(TorrentInfo::from).collect())
+    }
+
+    async fn detail(&self, id: &str) -> ApiResult<Detail> {
+        let d = self
+            .engine
+            .detail(parse_id(id)?)
+            .await
+            .map_err(ApiError::new)?;
+        Ok(Detail::from(&d))
+    }
+
+    async fn add(&self, req: AddRequest) -> ApiResult<String> {
+        self.add_inner(req)
+    }
+
+    async fn pause(&self, id: &str) -> ApiResult<()> {
+        self.engine
+            .pause(parse_id(id)?)
+            .await
+            .map_err(ApiError::new)
+    }
+
+    async fn resume(&self, id: &str) -> ApiResult<()> {
+        self.engine
+            .resume(parse_id(id)?)
+            .await
+            .map_err(ApiError::new)
+    }
+
+    async fn remove(&self, id: &str, delete_data: bool) -> ApiResult<()> {
+        let ih = parse_id(id)?;
+        self.engine
+            .remove(ih, delete_data)
+            .await
+            .map_err(ApiError::new)?;
+        let st = self.state.clone();
+        let _ = tokio::task::spawn_blocking(move || st.remove_torrent(&ih.0)).await;
+        Ok(())
+    }
+
+    async fn recheck(&self, id: &str) -> ApiResult<()> {
+        self.engine
+            .recheck(parse_id(id)?)
+            .await
+            .map_err(ApiError::new)
+    }
+
+    async fn announce(&self, id: &str) -> ApiResult<()> {
+        self.engine
+            .announce_now(parse_id(id)?)
+            .await
+            .map_err(ApiError::new)
+    }
+
+    async fn set_file_priority(&self, id: &str, file: usize, p: Priority) -> ApiResult<()> {
+        self.engine
+            .set_file_priority(parse_id(id)?, file, p.into())
+            .await
+            .map_err(ApiError::new)
+    }
+
+    async fn set_sequential(&self, id: &str, on: bool) -> ApiResult<()> {
+        self.engine
+            .set_sequential(parse_id(id)?, on)
+            .await
+            .map_err(ApiError::new)
+    }
+
+    async fn set_global_limits(&self, down: u64, up: u64) -> ApiResult<()> {
+        self.engine.set_global_limits(down, up);
+        Ok(())
+    }
+
+    async fn set_torrent_limits(&self, id: &str, down: u64, up: u64) -> ApiResult<()> {
+        self.engine
+            .set_torrent_limits(parse_id(id)?, down, up)
+            .await
+            .map_err(ApiError::new)
+    }
+
+    async fn move_in_queue(&self, id: &str, up: bool) -> ApiResult<()> {
+        self.engine.move_in_queue(parse_id(id)?, up);
+        Ok(())
+    }
+
+    async fn shutdown(&self) -> ApiResult<()> {
+        if self.stopping() {
+            return Ok(());
+        }
+        let _ = torrents::save_all(&self.engine, &self.state).await;
+        if !self.config().privacy.keep_history {
+            // "Do not keep history": completed torrents are forgotten on exit.
+            for s in self.engine.list() {
+                if s.completed_at.is_some() {
+                    let st = self.state.clone();
+                    let id = s.id.0;
+                    let _ = tokio::task::spawn_blocking(move || st.remove_torrent(&id)).await;
+                }
+            }
+        }
+        self.shutdown_tx.send_replace(true);
+        self.engine.shutdown().await;
+        if let Some(s) = self.current.lock().expect("current").take() {
+            tokio::spawn(async move { s.close().await });
+        }
+        let router = self.router.lock().expect("router").take();
+        if let Some(r) = router {
+            r.stop().await;
+        }
+        Ok(())
+    }
+}
+
+/// Waits until the service is told to stop (via [`Api::shutdown`]).
+pub async fn stopped(svc: &Service) {
+    let mut rx = svc.shutdown_tx.subscribe();
+    let _ = rx.wait_for(|s| *s).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_cfg() -> Config {
+        Config::default()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn starts_blocked_without_sam_and_accepts_torrents() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::under(d.path());
+        // Nothing listens on this port: the kill switch must hold.
+        let sam = SamConfig {
+            tcp_port: 1,
+            ..SamConfig::default()
+        };
+        let svc = Service::start(
+            paths,
+            test_cfg(),
+            ServiceOptions {
+                sam_override: Some(sam),
+                ..ServiceOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        // (A refused connection to localhost takes ~2 s on Windows.)
+        let mut rs = svc.router_state();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            rs.wait_for(|s| *s == RouterState::Down),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let st = svc.status().await.unwrap();
+        assert!(st.kill_switch_engaged);
+        assert_eq!(st.router, RouterState::Down);
+        assert!(st.router_error.unwrap().contains("SAM"));
+        assert_eq!(st.tunnel_profile, "max");
+        assert_eq!(st.hops, (3, 3));
+
+        let src = d.path().join("share");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("x.bin"), vec![1u8; 10_000]).unwrap();
+        let t = torrente_bt::create::create_torrent(&src, &Default::default()).unwrap();
+        let id = svc
+            .add(AddRequest {
+                source: AddSource::Torrent(t),
+                save_dir: Some(d.path().into()),
+                paused: false,
+                sequential: None,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let list = svc.list().await.unwrap();
+        assert_eq!(list[0].id, id);
+        assert_eq!(list[0].state, crate::api::State::Blocked);
+        let detail = svc.detail(&id).await.unwrap();
+        assert_eq!(detail.files.len(), 1);
+        assert!(svc.detail("zz").await.is_err());
+        svc.shutdown().await.unwrap();
+        stopped(&svc).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn live_session_releases_kill_switch() {
+        let Some(addr) = std::env::var("TORRENTE_LIVE_SAM")
+            .ok()
+            .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
+        else {
+            return;
+        };
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = test_cfg();
+        cfg.privacy.tunnel_profile = TunnelProfile::Fast;
+        let svc = Service::start(
+            Paths::under(d.path()),
+            cfg,
+            ServiceOptions {
+                sam_override: Some(SamConfig {
+                    host: addr.ip(),
+                    tcp_port: addr.port(),
+                    ..SamConfig::default()
+                }),
+                ..ServiceOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut rs = svc.router_state();
+        tokio::time::timeout(
+            Duration::from_secs(180),
+            rs.wait_for(|s| *s == RouterState::Ready),
+        )
+        .await
+        .expect("session ready")
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let st = svc.status().await.unwrap();
+        assert!(!st.kill_switch_engaged);
+        assert!(st.address.unwrap().ends_with(".b32.i2p"));
+        svc.shutdown().await.unwrap();
+    }
+}

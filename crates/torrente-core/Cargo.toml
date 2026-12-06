@@ -19,6 +19,11 @@ directories.workspace = true
 url.workspace = true
 redb.workspace = true
 tokio.workspace = true
+async-trait.workspace = true
+serde_json.workspace = true
+data-encoding.workspace = true
+rand.workspace = true
+hex.workspace = true
 torrente-bt.workspace = true
 
 [dev-dependencies]

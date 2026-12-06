@@ -1,0 +1,385 @@
+//! The control API shared by the TUI, the command-line subcommands and the local IPC
+//! channel. Everything here is plain serialisable data.
+
+use std::path::PathBuf;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use torrente_bt::{FilePriority, TorrentDetail, TorrentSnapshot, TorrentState};
+
+/// Error returned by API calls (already user-readable).
+#[derive(Debug, Clone, Serialize, Deserialize, thiserror::Error)]
+#[error("{0}")]
+pub struct ApiError(pub String);
+
+impl ApiError {
+    pub fn new(e: impl std::fmt::Display) -> Self {
+        ApiError(e.to_string())
+    }
+}
+
+pub type ApiResult<T> = Result<T, ApiError>;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    FetchingMetadata,
+    Checking,
+    Downloading,
+    Seeding,
+    Completed,
+    Paused,
+    Queued,
+    Blocked,
+    Error,
+}
+
+impl State {
+    pub fn key(self) -> &'static str {
+        match self {
+            State::FetchingMetadata => "state.metadata",
+            State::Checking => "state.checking",
+            State::Downloading => "state.downloading",
+            State::Seeding => "state.seeding",
+            State::Completed => "state.completed",
+            State::Paused => "state.paused",
+            State::Queued => "state.queued",
+            State::Blocked => "state.blocked",
+            State::Error => "state.error",
+        }
+    }
+}
+
+/// One row of the torrent list.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TorrentInfo {
+    /// Info-hash, hex.
+    pub id: String,
+    pub name: String,
+    pub state: State,
+    /// Recheck progress or error text.
+    pub state_detail: Option<String>,
+    pub size: u64,
+    pub total_size: u64,
+    pub have: u64,
+    pub progress: f64,
+    pub downloaded: u64,
+    pub uploaded: u64,
+    pub down_rate: u64,
+    pub up_rate: u64,
+    pub peers: u32,
+    pub seeds: u32,
+    pub known_peers: u32,
+    pub eta_secs: Option<u64>,
+    pub ratio: f64,
+    pub sequential: bool,
+    pub save_dir: PathBuf,
+    pub private: bool,
+    pub added_at: u64,
+    pub completed_at: Option<u64>,
+    pub down_limit: u64,
+    pub up_limit: u64,
+    pub files: usize,
+    /// Antimalware verdict (phase 8); `None` until scanned.
+    pub verdict: Option<String>,
+}
+
+impl From<&TorrentSnapshot> for TorrentInfo {
+    fn from(s: &TorrentSnapshot) -> Self {
+        let (state, state_detail) = match &s.state {
+            TorrentState::FetchingMetadata => (State::FetchingMetadata, None),
+            TorrentState::Checking(p) => (State::Checking, Some(format!("{:.0}%", p * 100.0))),
+            TorrentState::Downloading => (State::Downloading, None),
+            TorrentState::Seeding => (State::Seeding, None),
+            TorrentState::Completed => (State::Completed, None),
+            TorrentState::Paused => (State::Paused, None),
+            TorrentState::Queued => (State::Queued, None),
+            TorrentState::Blocked => (State::Blocked, None),
+            TorrentState::Error(e) => (State::Error, Some(e.clone())),
+        };
+        TorrentInfo {
+            id: s.id.to_hex(),
+            name: s.name.clone(),
+            state,
+            state_detail,
+            size: s.wanted_size,
+            total_size: s.total_size,
+            have: s.have_bytes,
+            progress: s.progress,
+            downloaded: s.downloaded,
+            uploaded: s.uploaded,
+            down_rate: s.down_rate,
+            up_rate: s.up_rate,
+            peers: s.peers,
+            seeds: s.seeds,
+            known_peers: s.known_peers,
+            eta_secs: s.eta.map(|d| d.as_secs()),
+            ratio: s.ratio,
+            sequential: s.sequential,
+            save_dir: s.save_dir.clone(),
+            private: s.private,
+            added_at: s.added_at,
+            completed_at: s.completed_at,
+            down_limit: s.down_limit,
+            up_limit: s.up_limit,
+            files: s.num_files,
+            verdict: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Priority {
+    Skip,
+    Normal,
+    High,
+}
+
+impl From<FilePriority> for Priority {
+    fn from(p: FilePriority) -> Self {
+        match p {
+            FilePriority::Skip => Priority::Skip,
+            FilePriority::Normal => Priority::Normal,
+            FilePriority::High => Priority::High,
+        }
+    }
+}
+
+impl From<Priority> for FilePriority {
+    fn from(p: Priority) -> Self {
+        match p {
+            Priority::Skip => FilePriority::Skip,
+            Priority::Normal => FilePriority::Normal,
+            Priority::High => FilePriority::High,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FileInfo {
+    pub path: PathBuf,
+    pub size: u64,
+    pub done: u64,
+    pub priority: Priority,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PeerInfo {
+    /// Short b32 address.
+    pub addr: String,
+    pub source: String,
+    pub outgoing: bool,
+    pub progress: f64,
+    pub down_rate: u64,
+    pub up_rate: u64,
+    pub downloaded: u64,
+    pub uploaded: u64,
+    pub rtt_ms: u64,
+    pub queue: u32,
+    pub flags: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TrackerInfo {
+    pub url: String,
+    pub status: String,
+    pub seeders: Option<u32>,
+    pub leechers: Option<u32>,
+    pub peers: usize,
+    pub next_announce_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Detail {
+    pub info: TorrentInfo,
+    pub files: Vec<FileInfo>,
+    pub peers: Vec<PeerInfo>,
+    pub trackers: Vec<TrackerInfo>,
+    pub piece_length: u64,
+    pub num_pieces: u32,
+    /// Bitfield of verified pieces.
+    pub have: Vec<u8>,
+    pub availability: Vec<u16>,
+    pub comment: Option<String>,
+    pub magnet: String,
+    pub hash_fails: u32,
+    pub wasted: u64,
+}
+
+impl From<&TorrentDetail> for Detail {
+    fn from(d: &TorrentDetail) -> Self {
+        Detail {
+            info: TorrentInfo::from(&d.snapshot),
+            files: d
+                .files
+                .iter()
+                .map(|f| FileInfo {
+                    path: f.path.clone(),
+                    size: f.size,
+                    done: f.done,
+                    priority: f.priority.into(),
+                })
+                .collect(),
+            peers: d
+                .peers
+                .iter()
+                .map(|p| PeerInfo {
+                    addr: p.addr.chars().take(16).collect(),
+                    source: p.source.label().to_owned(),
+                    outgoing: p.outgoing,
+                    progress: p.progress,
+                    down_rate: p.down_rate,
+                    up_rate: p.up_rate,
+                    downloaded: p.downloaded,
+                    uploaded: p.uploaded,
+                    rtt_ms: p.rtt_ms,
+                    queue: p.queue,
+                    flags: p.flags.clone(),
+                })
+                .collect(),
+            trackers: d
+                .trackers
+                .iter()
+                .map(|t| TrackerInfo {
+                    url: t.url.clone(),
+                    status: t.status.clone(),
+                    seeders: t.seeders,
+                    leechers: t.leechers,
+                    peers: t.last_peers,
+                    next_announce_secs: t.next_announce.map(|d| d.as_secs()),
+                })
+                .collect(),
+            piece_length: d.piece_length,
+            num_pieces: d.num_pieces,
+            have: d.have.clone(),
+            availability: d.availability.clone(),
+            comment: d.comment.clone(),
+            magnet: d.magnet.clone(),
+            hash_fails: d.hash_fails,
+            wasted: d.wasted,
+        }
+    }
+}
+
+/// Health of the I2P side, as shown in the status bar.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RouterState {
+    Starting,
+    Integrating,
+    Ready,
+    Degraded,
+    Down,
+}
+
+impl RouterState {
+    pub fn key(self) -> &'static str {
+        match self {
+            RouterState::Starting => "router.starting",
+            RouterState::Integrating => "router.integrating",
+            RouterState::Ready => "router.ready",
+            RouterState::Degraded => "router.degraded",
+            RouterState::Down => "router.down",
+        }
+    }
+}
+
+impl From<torrente_i2pd::RouterStatus> for RouterState {
+    fn from(s: torrente_i2pd::RouterStatus) -> Self {
+        use torrente_i2pd::RouterStatus as R;
+        match s {
+            R::Starting => RouterState::Starting,
+            R::Integrating => RouterState::Integrating,
+            R::Ready => RouterState::Ready,
+            R::Degraded => RouterState::Degraded,
+            R::Down => RouterState::Down,
+        }
+    }
+}
+
+/// Global status (status bar, `torrente status`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Status {
+    pub version: String,
+    pub router: RouterState,
+    /// "bundled" or "external".
+    pub router_mode: String,
+    /// Last error from the router/session layer, with help text.
+    pub router_error: Option<String>,
+    /// `true` while the kill switch holds all traffic.
+    pub kill_switch_engaged: bool,
+    /// Tunnel profile name: max, balanced, fast, custom.
+    pub tunnel_profile: String,
+    /// Hops (in, out).
+    pub hops: (u8, u8),
+    /// "ephemeral" or "persistent".
+    pub identity: String,
+    /// Our short b32 address while a session exists.
+    pub address: Option<String>,
+    pub down_rate: u64,
+    pub up_rate: u64,
+    pub down_limit: u64,
+    pub up_limit: u64,
+    pub torrents: usize,
+    pub active: usize,
+    /// Tor status when the antimalware lookups use it (phase 8).
+    pub tor: Option<String>,
+    pub session_uptime_secs: Option<u64>,
+}
+
+/// How to add a torrent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddRequest {
+    /// A magnet URI, or the raw bytes of a .torrent file.
+    pub source: AddSource,
+    pub save_dir: Option<PathBuf>,
+    pub paused: bool,
+    pub sequential: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AddSource {
+    Magnet(String),
+    /// Base64 when serialised.
+    Torrent(#[serde(with = "b64")] Vec<u8>),
+}
+
+mod b64 {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&data_encoding::BASE64.encode(v))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        let s = String::deserialize(d)?;
+        data_encoding::BASE64
+            .decode(s.as_bytes())
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// Every operation available to a front-end.
+#[async_trait]
+pub trait Api: Send + Sync {
+    async fn status(&self) -> ApiResult<Status>;
+    async fn list(&self) -> ApiResult<Vec<TorrentInfo>>;
+    async fn detail(&self, id: &str) -> ApiResult<Detail>;
+    /// Returns the new torrent's id.
+    async fn add(&self, req: AddRequest) -> ApiResult<String>;
+    async fn pause(&self, id: &str) -> ApiResult<()>;
+    async fn resume(&self, id: &str) -> ApiResult<()>;
+    async fn remove(&self, id: &str, delete_data: bool) -> ApiResult<()>;
+    async fn recheck(&self, id: &str) -> ApiResult<()>;
+    async fn announce(&self, id: &str) -> ApiResult<()>;
+    async fn set_file_priority(&self, id: &str, file: usize, p: Priority) -> ApiResult<()>;
+    async fn set_sequential(&self, id: &str, on: bool) -> ApiResult<()>;
+    /// Bytes per second, 0 = unlimited.
+    async fn set_global_limits(&self, down: u64, up: u64) -> ApiResult<()>;
+    async fn set_torrent_limits(&self, id: &str, down: u64, up: u64) -> ApiResult<()>;
+    async fn move_in_queue(&self, id: &str, up: bool) -> ApiResult<()>;
+    /// Stops the service (daemon) — announces "stopped" and saves the state.
+    async fn shutdown(&self) -> ApiResult<()>;
+}
