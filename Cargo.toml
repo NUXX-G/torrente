@@ -1,0 +1,85 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/torrente-sam",
+    "crates/torrente-i2pd",
+    "crates/torrente-http",
+    "crates/torrente-bt",
+    "crates/torrente-scan",
+    "crates/torrente-tor",
+    "crates/torrente-core",
+    "crates/torrente-remote",
+    "crates/torrente-tui",
+    "crates/torrente",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT"
+repository = "https://github.com/<USUARIO>/torrente"
+homepage = "https://github.com/<USUARIO>/torrente"
+authors = ["Torrente contributors"]
+publish = false
+
+[workspace.dependencies]
+torrente-sam = { path = "crates/torrente-sam" }
+torrente-i2pd = { path = "crates/torrente-i2pd" }
+torrente-http = { path = "crates/torrente-http" }
+torrente-bt = { path = "crates/torrente-bt" }
+torrente-scan = { path = "crates/torrente-scan" }
+torrente-tor = { path = "crates/torrente-tor" }
+torrente-core = { path = "crates/torrente-core" }
+torrente-remote = { path = "crates/torrente-remote" }
+torrente-tui = { path = "crates/torrente-tui" }
+
+tokio = { version = "1.47", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "fs", "process", "signal"] }
+async-trait = "0.1"
+futures = "0.3"
+bytes = "1"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+rand = "0.9"
+sha1 = "0.10"
+sha2 = "0.10"
+md-5 = "0.10"
+data-encoding = "2"
+hex = "0.4"
+percent-encoding = "2"
+url = "2"
+directories = "6"
+redb = "2"
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+zeroize = { version = "1", features = ["derive"] }
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
+ratatui = "0.29"
+crossterm = "0.28"
+clap = { version = "4", features = ["derive"] }
+infer = "0.19"
+regex = "1"
+feed-rs = "2"
+minisign-verify = "0.2"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+tempfile = "3"
+proptest = "1"
+criterion = "0.5"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = 3
+panic = "abort"
+strip = "symbols"
+
+[profile.dev.package."*"]
+opt-level = 1

@@ -1,0 +1,11 @@
+/target
+**/*.rs.bk
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts
+# Local test material, never committed
+/torrentsPruebas
+/speecs.md
+/dist
+*.log
+/.tools

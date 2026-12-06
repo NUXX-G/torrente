@@ -1,0 +1,22 @@
+[package]
+name = "torrente-core"
+description = "Orchestration, configuration, persistent state, scheduler, RSS and search"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+torrente-sam.workspace = true
+torrente-i2pd.workspace = true
+serde.workspace = true
+toml.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+directories.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

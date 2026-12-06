@@ -1,0 +1,15 @@
+[package]
+name = "torrente"
+description = "Private BitTorrent client that runs exclusively over I2P"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "torrente"
+path = "src/main.rs"
+
+[dependencies]

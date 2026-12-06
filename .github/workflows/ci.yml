@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Secret Service headers (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
+  integration:
+    name: Integration (real i2pd)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config i2pd
+      - name: Start i2pd (SAM only)
+        run: |
+          sudo systemctl stop i2pd || true
+          i2pd --daemon --datadir=$RUNNER_TEMP/i2pd --sam.enabled=true --http.enabled=false \
+               --httpproxy.enabled=false --socksproxy.enabled=false --loglevel=warn
+          for i in $(seq 1 60); do (echo "HELLO VERSION" | timeout 2 nc 127.0.0.1 7656 | grep -q OK) && break; sleep 2; done
+      - name: Live SAM tests (streams and datagrams)
+        env:
+          TORRENTE_LIVE_SAM: 127.0.0.1:7656
+          TORRENTE_LIVE_DATAGRAMS: "1"
+        run: cargo test --workspace --locked -- --nocapture
+        timeout-minutes: 30
+      - name: Leak test (no traffic outside SAM)
+        run: sudo -E env "PATH=$PATH" scripts/leak-test.sh
+        timeout-minutes: 20
+
+  audit:
+    name: Audit and licenses
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  fuzz:
+    name: Fuzz (short run)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install cargo-fuzz --locked
+      - name: Fuzz every target for 60 s
+        run: |
+          cd fuzz
+          for t in $(cargo fuzz list); do cargo fuzz run "$t" -- -max_total_time=60; done

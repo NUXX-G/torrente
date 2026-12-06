@@ -1,0 +1,709 @@
+//! Configuration (TOML). Every default is the "maximum privacy" choice (SPEC §14).
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::fsutil::write_private;
+use crate::paths::Paths;
+
+/// Errors loading or validating the configuration.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("cannot read {0}: {1}")]
+    Read(PathBuf, std::io::Error),
+    #[error("invalid configuration in {0}: {1}")]
+    Parse(PathBuf, String),
+    #[error("cannot write the configuration: {0}")]
+    Write(std::io::Error),
+    #[error("{0}")]
+    Invalid(String),
+}
+
+/// Default I2P trackers. See DECISIONS.md for how they were verified.
+pub const DEFAULT_TRACKERS: &[&str] = &[
+    "http://tracker2.postman.i2p/announce.php",
+    "http://opentracker.dg2.i2p/a",
+    "udp://opentracker.dg2.i2p:6969/",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub general: General,
+    pub paths: PathsConfig,
+    pub router: Router,
+    pub privacy: Privacy,
+    pub bittorrent: BitTorrent,
+    pub scan: Scan,
+    pub rss: Rss,
+    pub search: Search,
+    pub scheduler: Scheduler,
+    pub remote: Remote,
+    pub update: Update,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    #[default]
+    Auto,
+    Es,
+    En,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    Dark,
+    Light,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct General {
+    pub language: Language,
+    pub theme: Theme,
+    pub vim_keys: bool,
+    /// Force plain ASCII drawing (for terminals without full Unicode).
+    pub ascii: bool,
+    pub mouse: bool,
+    /// Set after the first-run wizard completes.
+    pub first_run_done: bool,
+}
+
+impl Default for General {
+    fn default() -> Self {
+        General {
+            language: Language::Auto,
+            theme: Theme::Dark,
+            vim_keys: false,
+            ascii: false,
+            mouse: true,
+            first_run_done: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct PathsConfig {
+    /// Final folder for clean files. Default: ~/Downloads/Torrente.
+    pub download_dir: Option<PathBuf>,
+    /// Quarantine folder where data is written while downloading and scanning.
+    pub quarantine_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RouterKind {
+    /// Bundled i2pd (falls back to an existing router if `use_existing`).
+    #[default]
+    Bundled,
+    /// Always use an external router (i2pd or Java I2P with SAM).
+    External,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Router {
+    pub kind: RouterKind,
+    /// Reuse a router already listening on the SAM port instead of failing.
+    pub use_existing: bool,
+    pub binary: Option<PathBuf>,
+    pub sam_port: u16,
+    pub sam_udp_port: u16,
+    /// Router bandwidth (KB/s), shared traffic included. Generous by default.
+    pub bandwidth_kbps: u32,
+    /// Share of the bandwidth given to the I2P network.
+    pub share_percent: u8,
+    pub upnp: bool,
+}
+
+impl Default for Router {
+    fn default() -> Self {
+        Router {
+            kind: RouterKind::Bundled,
+            use_existing: true,
+            binary: None,
+            sam_port: 7656,
+            sam_udp_port: 7655,
+            bandwidth_kbps: 2048,
+            share_percent: 80,
+            upnp: false,
+        }
+    }
+}
+
+/// Tunnel profiles (SPEC §4).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TunnelProfile {
+    /// 3 hops, 3 tunnels in/out.
+    #[default]
+    Max,
+    /// 2 hops, 4 tunnels.
+    Balanced,
+    /// 1 hop, 5 tunnels. Less anonymity.
+    Fast,
+    /// User-defined (0–3 hops, 1–8 tunnels).
+    Custom,
+}
+
+impl TunnelProfile {
+    pub const ALL: [TunnelProfile; 4] = [
+        TunnelProfile::Max,
+        TunnelProfile::Balanced,
+        TunnelProfile::Fast,
+        TunnelProfile::Custom,
+    ];
+
+    pub fn next(self) -> TunnelProfile {
+        let i = Self::ALL.iter().position(|p| *p == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct CustomTunnels {
+    pub hops: u8,
+    pub quantity: u8,
+}
+
+impl Default for CustomTunnels {
+    fn default() -> Self {
+        CustomTunnels {
+            hops: 3,
+            quantity: 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum IdentityMode {
+    /// New I2P address on every start.
+    #[default]
+    Ephemeral,
+    /// Same address every time (key stored encrypted).
+    Persistent,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Privacy {
+    pub tunnel_profile: TunnelProfile,
+    pub custom_tunnels: CustomTunnels,
+    pub identity: IdentityMode,
+    /// Logs are off by default.
+    pub logs: bool,
+    /// Debug logs may include torrent names and full destinations. Explicit opt-in.
+    pub debug_logs: bool,
+    /// Keep completed/removed torrents in history after closing.
+    pub keep_history: bool,
+    /// Encrypt the local state with a password (Argon2id + XChaCha20-Poly1305).
+    pub encrypt_state: bool,
+}
+
+impl Default for Privacy {
+    fn default() -> Self {
+        Privacy {
+            tunnel_profile: TunnelProfile::Max,
+            custom_tunnels: CustomTunnels::default(),
+            identity: IdentityMode::Ephemeral,
+            logs: false,
+            debug_logs: false,
+            keep_history: true,
+            encrypt_state: false,
+        }
+    }
+}
+
+impl Privacy {
+    /// (hops, quantity) for the selected profile.
+    pub fn tunnel_shape(&self) -> (u8, u8) {
+        match self.tunnel_profile {
+            TunnelProfile::Max => (3, 3),
+            TunnelProfile::Balanced => (2, 4),
+            TunnelProfile::Fast => (1, 5),
+            TunnelProfile::Custom => (
+                self.custom_tunnels.hops.min(3),
+                self.custom_tunnels.quantity.clamp(1, 8),
+            ),
+        }
+    }
+
+    /// True when the selected profile weakens anonymity (UI must warn).
+    pub fn reduced_anonymity(&self) -> bool {
+        self.tunnel_shape().0 < 2
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LimitAction {
+    #[default]
+    Pause,
+    Remove,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct BitTorrent {
+    pub max_active_downloads: u32,
+    pub max_active_uploads: u32,
+    /// Connections per torrent. Tuned for I2P: tunnels are shared, so fewer than clearnet.
+    pub max_peers_per_torrent: u32,
+    pub max_peers_global: u32,
+    /// KB/s, 0 = unlimited.
+    pub download_limit_kbps: u32,
+    pub upload_limit_kbps: u32,
+    pub ratio_limit: Option<f64>,
+    pub seed_time_limit_minutes: Option<u64>,
+    pub on_limit: LimitAction,
+    pub trackers: Vec<String>,
+    pub add_default_trackers_to_magnets: bool,
+    pub dht: bool,
+    pub pex: bool,
+    pub udp_trackers: bool,
+    pub sequential_by_default: bool,
+    /// Write cache per torrent, in MiB.
+    pub write_cache_mib: u32,
+    /// Preallocate files on disk.
+    pub preallocate: bool,
+}
+
+impl Default for BitTorrent {
+    fn default() -> Self {
+        BitTorrent {
+            max_active_downloads: 3,
+            max_active_uploads: 5,
+            max_peers_per_torrent: 30,
+            max_peers_global: 120,
+            download_limit_kbps: 0,
+            upload_limit_kbps: 0,
+            ratio_limit: None,
+            seed_time_limit_minutes: None,
+            on_limit: LimitAction::Pause,
+            trackers: DEFAULT_TRACKERS.iter().map(|s| s.to_string()).collect(),
+            add_default_trackers_to_magnets: true,
+            dht: true,
+            pex: true,
+            udp_trackers: true,
+            sequential_by_default: false,
+            write_cache_mib: 16,
+            preallocate: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct EngineConfig {
+    pub enabled: bool,
+    /// Requests per minute (respect each API's free tier).
+    pub requests_per_minute: u32,
+    /// Set once the user has seen what is sent and to whom.
+    pub disclosure_accepted: bool,
+}
+
+impl EngineConfig {
+    fn off(rpm: u32) -> Self {
+        EngineConfig {
+            enabled: false,
+            requests_per_minute: rpm,
+            disclosure_accepted: false,
+        }
+    }
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        EngineConfig::off(4)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Scan {
+    /// Local ClamAV, used when installed.
+    pub clamav: bool,
+    /// UNKNOWN verdicts need confirmation before leaving quarantine.
+    pub confirm_unknown: bool,
+    /// Online lookups go over Tor. Direct mode reveals your IP: explicit opt-in.
+    pub direct_connection: bool,
+    pub virustotal: EngineConfig,
+    pub malwarebazaar: EngineConfig,
+    pub hybrid_analysis: EngineConfig,
+    pub metadefender: EngineConfig,
+}
+
+impl Default for Scan {
+    fn default() -> Self {
+        Scan {
+            clamav: true,
+            confirm_unknown: false,
+            direct_connection: false,
+            virustotal: EngineConfig::off(4),
+            malwarebazaar: EngineConfig::off(10),
+            hybrid_analysis: EngineConfig::off(5),
+            metadefender: EngineConfig::off(10),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct RssRule {
+    pub name: String,
+    /// Plain text (case-insensitive) or a regex if `regex` is true.
+    pub include: String,
+    pub exclude: String,
+    pub regex: bool,
+    pub download_dir: Option<PathBuf>,
+    pub sequential: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct RssFeed {
+    /// Must be an `.i2p` address: internet feeds would leak your IP.
+    pub url: String,
+    pub enabled: bool,
+    pub interval_minutes: u32,
+    pub rules: Vec<RssRule>,
+}
+
+impl Default for RssFeed {
+    fn default() -> Self {
+        RssFeed {
+            url: String::new(),
+            enabled: true,
+            interval_minutes: 30,
+            rules: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Rss {
+    pub feeds: Vec<RssFeed>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct SearchSourceConfig {
+    pub name: String,
+    pub kind: String,
+    pub url: String,
+    pub enabled: bool,
+}
+
+impl Default for SearchSourceConfig {
+    fn default() -> Self {
+        SearchSourceConfig {
+            name: String::new(),
+            kind: "postman".into(),
+            url: String::new(),
+            enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Search {
+    pub sources: Vec<SearchSourceConfig>,
+}
+
+impl Default for Search {
+    fn default() -> Self {
+        Search {
+            sources: vec![SearchSourceConfig {
+                name: "Postman".into(),
+                kind: "postman".into(),
+                url: "http://tracker2.postman.i2p/".into(),
+                enabled: true,
+            }],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ScheduleAction {
+    /// Apply the given speed limits.
+    #[default]
+    Limit,
+    /// Pause all torrents.
+    Pause,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ScheduleRule {
+    /// Days of week 1 (Monday) … 7 (Sunday). Empty = every day.
+    pub days: Vec<u8>,
+    /// "HH:MM", local time.
+    pub start: String,
+    pub end: String,
+    pub action: ScheduleAction,
+    pub download_kbps: u32,
+    pub upload_kbps: u32,
+}
+
+impl Default for ScheduleRule {
+    fn default() -> Self {
+        ScheduleRule {
+            days: Vec::new(),
+            start: "01:00".into(),
+            end: "08:00".into(),
+            action: ScheduleAction::Limit,
+            download_kbps: 0,
+            upload_kbps: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Scheduler {
+    pub enabled: bool,
+    pub rules: Vec<ScheduleRule>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Remote {
+    /// Web control served ONLY as an I2P service. Off by default.
+    pub enabled: bool,
+    /// Argon2id PHC string. Set with `torrente remote set-password`.
+    pub password_hash: Option<String>,
+    /// Keep the same .b32.i2p address for the remote service across restarts.
+    pub persistent_address: bool,
+    pub max_attempts: u32,
+}
+
+impl Default for Remote {
+    fn default() -> Self {
+        Remote {
+            enabled: false,
+            password_hash: None,
+            persistent_address: true,
+            max_attempts: 5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Update {
+    /// Optional `.i2p` mirror for `torrente update`.
+    pub i2p_mirror: Option<String>,
+}
+
+fn host_of(url: &str) -> Option<String> {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+}
+
+/// True if `url` points to an I2P host (http/https/udp).
+pub fn is_i2p_url(url: &str) -> bool {
+    host_of(url).is_some_and(|h| torrente_sam::is_i2p_host(&h))
+}
+
+impl Config {
+    /// Loads the configuration, creating it with defaults if it does not exist.
+    pub fn load_or_create(path: &Path) -> Result<Config, ConfigError> {
+        if !path.exists() {
+            let cfg = Config::default();
+            cfg.save(path)?;
+            return Ok(cfg);
+        }
+        Self::load(path)
+    }
+
+    pub fn load(path: &Path) -> Result<Config, ConfigError> {
+        let text = std::fs::read_to_string(path).map_err(|e| ConfigError::Read(path.into(), e))?;
+        let cfg: Config =
+            toml::from_str(&text).map_err(|e| ConfigError::Parse(path.into(), e.to_string()))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
+        self.validate()?;
+        let text = toml::to_string_pretty(self).map_err(|e| ConfigError::Invalid(e.to_string()))?;
+        let header = "# Torrente configuration. See SPEC.md / README for every option.\n\
+                      # Defaults are the maximum-privacy choices.\n\n";
+        write_private(path, format!("{header}{text}").as_bytes()).map_err(ConfigError::Write)
+    }
+
+    /// Enforces the non-negotiable rules: no internet trackers, feeds or mirrors.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        for t in &self.bittorrent.trackers {
+            if !is_i2p_url(t) {
+                return Err(ConfigError::Invalid(format!(
+                    "tracker {t} is not an .i2p address (only I2P trackers are allowed)"
+                )));
+            }
+        }
+        for f in &self.rss.feeds {
+            if !is_i2p_url(&f.url) {
+                return Err(ConfigError::Invalid(format!(
+                    "RSS feed {} is not an .i2p address: internet feeds would reveal your IP",
+                    f.url
+                )));
+            }
+        }
+        for s in &self.search.sources {
+            if !is_i2p_url(&s.url) {
+                return Err(ConfigError::Invalid(format!(
+                    "search source {} is not an .i2p address",
+                    s.url
+                )));
+            }
+        }
+        if let Some(m) = &self.update.i2p_mirror {
+            if !is_i2p_url(m) {
+                return Err(ConfigError::Invalid(
+                    "update.i2p_mirror must be .i2p".into(),
+                ));
+            }
+        }
+        if self.privacy.custom_tunnels.hops > 3
+            || !(1..=8).contains(&self.privacy.custom_tunnels.quantity)
+        {
+            return Err(ConfigError::Invalid(
+                "custom tunnels: hops 0–3, quantity 1–8".into(),
+            ));
+        }
+        for r in &self.scheduler.rules {
+            crate::config::parse_hhmm(&r.start)
+                .and(crate::config::parse_hhmm(&r.end))
+                .ok_or_else(|| ConfigError::Invalid(format!("bad schedule time {}", r.start)))?;
+        }
+        Ok(())
+    }
+
+    pub fn download_dir(&self) -> PathBuf {
+        self.paths
+            .download_dir
+            .clone()
+            .unwrap_or_else(Paths::default_download_dir)
+    }
+
+    pub fn quarantine_dir(&self, paths: &Paths) -> PathBuf {
+        self.paths
+            .quarantine_dir
+            .clone()
+            .unwrap_or_else(|| paths.default_quarantine())
+    }
+}
+
+/// Parses "HH:MM" into minutes after midnight.
+pub fn parse_hhmm(s: &str) -> Option<u32> {
+    let (h, m) = s.trim().split_once(':')?;
+    let h: u32 = h.parse().ok()?;
+    let m: u32 = m.parse().ok()?;
+    (h < 24 && m < 60).then_some(h * 60 + m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_maximum_privacy() {
+        let c = Config::default();
+        assert_eq!(c.privacy.tunnel_profile, TunnelProfile::Max);
+        assert_eq!(c.privacy.tunnel_shape(), (3, 3));
+        assert_eq!(c.privacy.identity, IdentityMode::Ephemeral);
+        assert!(!c.privacy.logs);
+        assert!(c.privacy.keep_history);
+        assert!(c.scan.clamav);
+        assert!(!c.scan.virustotal.enabled);
+        assert!(!c.scan.malwarebazaar.enabled);
+        assert!(!c.scan.hybrid_analysis.enabled);
+        assert!(!c.scan.metadefender.enabled);
+        assert!(!c.scan.direct_connection);
+        assert!(!c.remote.enabled);
+        assert!(c.bittorrent.add_default_trackers_to_magnets);
+        assert!(!c.router.upnp);
+        c.validate().unwrap();
+    }
+
+    #[test]
+    fn profiles() {
+        let mut p = Privacy {
+            tunnel_profile: TunnelProfile::Balanced,
+            ..Privacy::default()
+        };
+        assert_eq!(p.tunnel_shape(), (2, 4));
+        p.tunnel_profile = TunnelProfile::Fast;
+        assert_eq!(p.tunnel_shape(), (1, 5));
+        assert!(p.reduced_anonymity());
+        p.tunnel_profile = TunnelProfile::Custom;
+        p.custom_tunnels = CustomTunnels {
+            hops: 0,
+            quantity: 8,
+        };
+        assert_eq!(p.tunnel_shape(), (0, 8));
+        assert!(p.reduced_anonymity());
+        assert_eq!(TunnelProfile::Custom.next(), TunnelProfile::Max);
+    }
+
+    #[test]
+    fn rejects_internet_urls() {
+        let mut c = Config::default();
+        c.bittorrent
+            .trackers
+            .push("udp://tracker.openbittorrent.com:80/announce".into());
+        assert!(c.validate().is_err());
+
+        let mut c = Config::default();
+        c.rss.feeds.push(RssFeed {
+            url: "https://example.com/rss".into(),
+            ..RssFeed::default()
+        });
+        assert!(c.validate().is_err());
+
+        let mut c = Config::default();
+        c.rss.feeds.push(RssFeed {
+            url: "http://feeds.example.i2p/rss".into(),
+            ..RssFeed::default()
+        });
+        assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn toml_roundtrip_and_partial_files() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        let c = Config::load_or_create(&p).unwrap();
+        assert_eq!(Config::load(&p).unwrap(), c);
+
+        std::fs::write(&p, "[privacy]\nidentity = \"persistent\"\n").unwrap();
+        let c = Config::load(&p).unwrap();
+        assert_eq!(c.privacy.identity, IdentityMode::Persistent);
+        assert_eq!(c.privacy.tunnel_profile, TunnelProfile::Max);
+
+        std::fs::write(&p, "[privacy]\nunknown_key = 1\n").unwrap();
+        assert!(
+            Config::load(&p).is_err(),
+            "typos must not be silently ignored"
+        );
+    }
+
+    #[test]
+    fn hhmm() {
+        assert_eq!(parse_hhmm("01:00"), Some(60));
+        assert_eq!(parse_hhmm("23:59"), Some(23 * 60 + 59));
+        assert_eq!(parse_hhmm("24:00"), None);
+        assert_eq!(parse_hhmm("abc"), None);
+    }
+}
