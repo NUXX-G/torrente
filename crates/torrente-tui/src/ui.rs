@@ -667,6 +667,20 @@ fn status_bar(f: &mut Frame, app: &App, area: Rect) {
                 ),
                 t.style(t.up),
             ));
+            spans.push(sep.clone());
+            spans.push(Span::styled(
+                format!("{}: ", app.t("status.peers")),
+                t.style(t.dim),
+            ));
+            spans.push(Span::raw(st.peers.to_string()));
+            if let Some(ms) = st.latency_ms {
+                spans.push(Span::raw("  "));
+                spans.push(Span::styled(
+                    format!("{}: ", app.t("status.latency")),
+                    t.style(t.dim),
+                ));
+                spans.push(Span::raw(fmt::latency(ms)));
+            }
             if let Some(tor) = &st.tor {
                 spans.push(sep.clone());
                 spans.push(Span::styled(

@@ -492,6 +492,17 @@ impl Api for Service {
                 .iter()
                 .filter(|s| matches!(s.state, TorrentState::Downloading | TorrentState::Seeding))
                 .count(),
+            peers: list.iter().map(|s| s.peers).sum(),
+            latency_ms: {
+                // Weighted by the number of peers of each torrent.
+                let (sum, n) = list
+                    .iter()
+                    .filter(|s| s.avg_rtt_ms > 0)
+                    .fold((0u64, 0u64), |(a, n), s| {
+                        (a + s.avg_rtt_ms as u64 * s.peers as u64, n + s.peers as u64)
+                    });
+                (n > 0).then(|| sum / n)
+            },
             tor: None,
             session_uptime_secs: info.since.map(|t| t.elapsed().as_secs()),
         })

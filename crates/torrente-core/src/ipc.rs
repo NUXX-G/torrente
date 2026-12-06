@@ -442,6 +442,8 @@ mod tests {
                 up_limit: 0,
                 torrents: 0,
                 active: 0,
+                peers: 7,
+                latency_ms: Some(2400),
                 tor: None,
                 session_uptime_secs: None,
             })

@@ -57,6 +57,8 @@
 "status.ks_armed" = "armed"
 "status.ks_engaged" = "BLOCKING"
 "status.tor" = "Tor"
+"status.peers" = "Peers"
+"status.latency" = "latency"
 "status.ephemeral" = "ephemeral"
 "status.persistent" = "persistent"
 "status.unlimited" = "∞"

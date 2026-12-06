@@ -138,6 +138,9 @@ pub struct TorrentSnapshot {
     pub peers: u32,
     pub seeds: u32,
     pub known_peers: u32,
+    /// Mean measured round trip to connected peers (0 = none measured yet). Over I2P this is
+    /// dominated by the tunnels of both ends.
+    pub avg_rtt_ms: u32,
     pub eta: Option<Duration>,
     pub ratio: f64,
     pub sequential: bool,
@@ -460,6 +463,7 @@ pub(crate) fn spawn(shared: Arc<EngineShared>, init: Init) -> TorrentHandle {
         peers: 0,
         seeds: 0,
         known_peers: 0,
+        avg_rtt_ms: 0,
         eta: None,
         ratio: 0.0,
         sequential: init.sequential,
@@ -1937,6 +1941,19 @@ impl Actor {
                 .filter(|p| p.bitfield.as_ref().is_some_and(|b| b.is_full()))
                 .count() as u32,
             known_peers: self.known.len() as u32,
+            avg_rtt_ms: {
+                let rtts: Vec<u64> = self
+                    .peers
+                    .values()
+                    .map(|p| p.stats.rtt_ms.load(Ordering::Relaxed))
+                    .filter(|&r| r > 0)
+                    .collect();
+                if rtts.is_empty() {
+                    0
+                } else {
+                    (rtts.iter().sum::<u64>() / rtts.len() as u64).min(u32::MAX as u64) as u32
+                }
+            },
             eta: (down_rate > 0 && left > 0).then(|| Duration::from_secs(left / down_rate)),
             ratio: if size_for_ratio > 0 {
                 uploaded as f64 / size_for_ratio as f64

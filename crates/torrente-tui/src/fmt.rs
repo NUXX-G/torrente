@@ -35,6 +35,15 @@ pub fn limit(n: u64, i: &I18n) -> String {
     }
 }
 
+/// Round-trip time: milliseconds below one second, seconds with one decimal above.
+pub fn latency(ms: u64) -> String {
+    if ms < 1000 {
+        format!("{ms} ms")
+    } else {
+        format!("{:.1} s", ms as f64 / 1000.0)
+    }
+}
+
 pub fn duration(secs: u64, i: &I18n) -> String {
     let (d, h, m, s) = (secs / 86400, secs / 3600 % 24, secs / 60 % 60, secs % 60);
     if d > 0 {

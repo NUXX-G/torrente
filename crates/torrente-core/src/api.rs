@@ -345,6 +345,12 @@ pub struct Status {
     pub up_limit: u64,
     pub torrents: usize,
     pub active: usize,
+    /// Connected peers over all torrents.
+    #[serde(default)]
+    pub peers: u32,
+    /// Mean round trip to peers, in ms (tunnel latency of both ends), when measured.
+    #[serde(default)]
+    pub latency_ms: Option<u64>,
     /// Tor status when the antimalware lookups use it (phase 8).
     pub tor: Option<String>,
     pub session_uptime_secs: Option<u64>,

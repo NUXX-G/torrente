@@ -60,6 +60,8 @@ impl Api for Fake {
             up_limit: 100_000,
             torrents: 1,
             active: 1,
+            peers: 7,
+            latency_ms: Some(2400),
             tor: Some("off".into()),
             session_uptime_secs: None,
         })
