@@ -10,9 +10,11 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use tokio::sync::watch;
+use torrente_bt::dht::{Dht, SamDhtNet};
+use torrente_bt::udp_tracker::UdpTracker;
 use torrente_bt::{
-    AddOptions, Engine, InfoHash, Magnet, Metainfo, OfflineTransport, SamTransport, Source,
-    TorrentState,
+    AddOptions, Engine, InfoHash, Magnet, Metainfo, OfflineTransport, PeerAddr, SamTransport,
+    Source, TorrentState,
 };
 use torrente_i2pd::{sam_available, sam_help, RouterConfig, RouterManager, RouterMode};
 use torrente_sam::{SamConfig, Session, SessionOptions, SessionStyle, TunnelSettings};
@@ -27,6 +29,9 @@ use crate::state::{Plain, Sealer, State};
 use crate::torrents;
 
 const IDENTITY_KEY: &str = "identity.private_key";
+const DHT_NODES_KEY: &str = "dht.nodes";
+/// Nodes kept between runs to bootstrap the DHT.
+const MAX_SAVED_NODES: usize = 200;
 
 /// Start-up options that are not part of the configuration file.
 #[derive(Debug, Clone, Default)]
@@ -218,8 +223,14 @@ impl Service {
                 .map_err(ApiError::new)?
                 .and_then(|k| String::from_utf8(k).ok()),
         };
+        let bt = &cfg.bittorrent;
         Ok(SessionOptions {
-            style: SessionStyle::Stream,
+            // Datagram subsessions (DHT, UDP trackers) need a PRIMARY session.
+            style: if bt.dht || bt.udp_trackers {
+                SessionStyle::Primary
+            } else {
+                SessionStyle::Stream
+            },
             private_key,
             tunnels: tunnel_settings(&cfg),
             ..SessionOptions::default()
@@ -270,9 +281,24 @@ impl Service {
                     continue;
                 }
             };
+            let primary = opts.style == SessionStyle::Primary;
             let created = tokio::select! {
-                r = Session::create(sam.clone(), opts) => r,
+                r = Session::create(sam.clone(), opts.clone()) => r,
                 _ = shutdown.changed() => break,
+            };
+            // A bridge without PRIMARY sessions still gets streams (no DHT / UDP trackers).
+            let created = match created {
+                Err(_) if primary => {
+                    let opts = SessionOptions {
+                        style: SessionStyle::Stream,
+                        ..opts
+                    };
+                    tokio::select! {
+                        r = Session::create(sam.clone(), opts) => r,
+                        _ = shutdown.changed() => break,
+                    }
+                }
+                r => r,
             };
             let session = match created {
                 Ok(s) => s,
@@ -297,6 +323,9 @@ impl Service {
             *self.current.lock().expect("current") = Some(session.clone());
             self.engine
                 .set_transport(SamTransport::new(session.clone(), 4));
+            if session.is_primary() {
+                self.start_datagrams(&session).await;
+            }
             self.set_router_state(RouterState::Ready);
             if let Some(r) = self.router.lock().expect("router").as_ref() {
                 r.set_status(torrente_i2pd::RouterStatus::Ready);
@@ -309,6 +338,9 @@ impl Service {
             }
             // Kill switch: no transport until a new session exists.
             self.engine.set_transport(OfflineTransport::new());
+            self.save_dht_nodes();
+            self.engine.set_dht(None);
+            self.engine.set_udp_tracker(None);
             *self.current.lock().expect("current") = None;
             session.close().await;
             {
@@ -320,6 +352,59 @@ impl Service {
                 self.set_router_state(RouterState::Down);
                 self.set_error(Some("the I2P session was lost; reconnecting".into()));
             }
+        }
+    }
+
+    /// UDP tracker client and DHT node on datagram subsessions of `session`.
+    async fn start_datagrams(&self, session: &Session) {
+        let bt = self.config().bittorrent;
+        // Random ports per session: nothing ties two sessions together.
+        let base: u16 = rand::random_range(10_000..30_000) * 2;
+        if bt.udp_trackers {
+            match UdpTracker::new(session.clone(), base).await {
+                Ok(u) => self.engine.set_udp_tracker(Some(u)),
+                Err(e) => tracing::warn!("UDP trackers unavailable: {e}"),
+            }
+        }
+        if bt.dht {
+            let port = base + 2; // query port; responses on port + 1
+            match SamDhtNet::new(session, port).await {
+                Ok(net) => {
+                    let dht = Dht::new(net, port);
+                    for (hash, port) in self.load_dht_nodes() {
+                        dht.add_node(&PeerAddr::Hash(hash), port);
+                    }
+                    self.engine.set_dht(Some(dht));
+                }
+                Err(e) => tracing::warn!("DHT unavailable: {e}"),
+            }
+        }
+    }
+
+    fn load_dht_nodes(&self) -> Vec<([u8; 32], u16)> {
+        let Ok(Some(b)) = self.state.get(DHT_NODES_KEY) else {
+            return Vec::new();
+        };
+        b.chunks_exact(34)
+            .take(MAX_SAVED_NODES)
+            .map(|c| {
+                (
+                    c[..32].try_into().expect("32"),
+                    u16::from_be_bytes([c[32], c[33]]),
+                )
+            })
+            .collect()
+    }
+
+    fn save_dht_nodes(&self) {
+        let Some(dht) = self.engine.dht() else { return };
+        let mut b = Vec::new();
+        for (hash, port) in dht.nodes().into_iter().take(MAX_SAVED_NODES) {
+            b.extend_from_slice(&hash);
+            b.extend_from_slice(&port.to_be_bytes());
+        }
+        if !b.is_empty() {
+            let _ = self.state.put(DHT_NODES_KEY, &b);
         }
     }
 
@@ -490,6 +575,7 @@ impl Api for Service {
             return Ok(());
         }
         let _ = torrents::save_all(&self.engine, &self.state).await;
+        self.save_dht_nodes();
         if !self.config().privacy.keep_history {
             // "Do not keep history": completed torrents are forgotten on exit.
             for s in self.engine.list() {

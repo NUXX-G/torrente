@@ -675,3 +675,57 @@ async fn private_torrents_ignore_pex() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dht_finds_peers_without_trackers() {
+    use torrente_bt::dht::{memory::Hub, Dht, NodeAddr};
+    use torrente_bt::transport::memory::fake_destination;
+    let net = MemoryNetwork::new();
+    let hub = Hub::default();
+    let dht_of = |seed: u64| {
+        let d = Arc::new(fake_destination(seed));
+        (Dht::new(hub.node(d.clone(), 7000), 7000), d)
+    };
+    // A bootstrap node that only runs the DHT.
+    let (_boot, boot_dest) = dht_of(130);
+    let boot = NodeAddr {
+        hash: torrente_sam::Destination::hash(&boot_dest),
+        dest: Some(boot_dest.clone()),
+        port: 7000,
+    };
+    let files = vec![("d.bin", data(500_000, 10))];
+    // No tracker in the torrent.
+    let meta = Arc::new(Metainfo::from_bytes(&make_torrent(&files, 64 * 1024, None)).unwrap());
+
+    let b_t = net.node(131);
+    let (b_dht, _) = dht_of(131);
+    assert!(b_dht.ping(&boot).await);
+    let b_dir = tempfile::tempdir().unwrap();
+    write_files(b_dir.path(), &files);
+    let b = Engine::new(b_t, settings());
+    b.set_dht(Some(b_dht));
+    b.add(
+        Source::Metainfo(meta.clone()),
+        AddOptions::new(b_dir.path().into()),
+    )
+    .unwrap();
+    wait_for(&b, |s| s.state == TorrentState::Seeding, 20).await;
+    tokio::time::sleep(Duration::from_secs(2)).await; // B's first lookup announces it
+
+    let a_t = net.node(132);
+    let (a_dht, _) = dht_of(132);
+    assert!(a_dht.ping(&boot).await);
+    let a_dir = tempfile::tempdir().unwrap();
+    let a = Engine::new(a_t, settings());
+    a.set_dht(Some(a_dht));
+    a.add(
+        Source::Metainfo(meta.clone()),
+        AddOptions::new(a_dir.path().into()),
+    )
+    .unwrap();
+    wait_for(&a, |s| s.state == TorrentState::Seeding, 30).await;
+    assert_eq!(
+        std::fs::read(a_dir.path().join("set/d.bin")).unwrap(),
+        files[0].1
+    );
+}

@@ -29,6 +29,8 @@ const MAX_KNOWN_PEERS: usize = 2000;
 const MAX_CONNECTING: usize = 8;
 const CHOKE_INTERVAL: Duration = Duration::from_secs(10);
 const OPTIMISTIC_INTERVAL: Duration = Duration::from_secs(30);
+pub const DHT_INTERVAL: Duration = Duration::from_secs(15 * 60);
+const DHT_INTERVAL_FEW: Duration = Duration::from_secs(5 * 60);
 /// Default interval between PEX messages (BEP 11: at most one per minute).
 pub const PEX_INTERVAL: Duration = Duration::from_secs(60);
 const UPLOAD_SLOTS: usize = 4;
@@ -251,6 +253,7 @@ enum Internal {
     CheckDone(Bitfield),
     CheckProgress(u32),
     Announced(usize, Result<tracker::AnnounceResponse, String>),
+    DhtDone(Vec<PeerAddr>),
 }
 
 struct PeerEntry {
@@ -425,6 +428,9 @@ struct Actor {
     last_choke: Instant,
     last_optimistic: Instant,
     last_pex: Instant,
+    /// Next DHT lookup; `dht_running` while one is in flight.
+    next_dht: Instant,
+    dht_running: bool,
     internal_tx: mpsc::UnboundedSender<Internal>,
     peer_tx: mpsc::Sender<PeerEvent>,
     snap_tx: watch::Sender<TorrentSnapshot>,
@@ -522,6 +528,8 @@ pub(crate) fn spawn(shared: Arc<EngineShared>, init: Init) -> TorrentHandle {
         last_choke: now,
         last_optimistic: now,
         last_pex: now,
+        next_dht: now,
+        dht_running: false,
         internal_tx,
         peer_tx,
         snap_tx,
@@ -1014,6 +1022,19 @@ impl Actor {
                 }
             }
             Internal::Announced(idx, res) => self.announced(idx, res),
+            Internal::DhtDone(peers) => {
+                self.dht_running = false;
+                // Fewer peers → look again sooner.
+                let wait = if self.peers.len() < 5 {
+                    DHT_INTERVAL_FEW
+                } else {
+                    DHT_INTERVAL
+                };
+                self.next_dht = Instant::now() + wait;
+                if !self.private() {
+                    self.add_known(peers, PeerSource::Dht);
+                }
+            }
         }
     }
 
@@ -1137,6 +1158,9 @@ impl Actor {
             }
             PeerEvent::DhtPort(key, port) => {
                 if let Some(p) = self.peers.get(&key) {
+                    if let Some(dht) = self.shared.dht().filter(|_| !self.private()) {
+                        dht.add_node(&p.addr, port);
+                    }
                     let _ = self.shared.events.send(EngineEvent::DhtNode {
                         addr: p.addr.clone(),
                         port,
@@ -1474,6 +1498,7 @@ impl Actor {
             }
             self.connect_more();
             self.announce_due();
+            self.dht_due(now);
             if now.duration_since(self.last_pex) >= self.shared.settings().pex_interval {
                 self.last_pex = now;
                 self.send_pex();
@@ -1717,6 +1742,21 @@ impl Actor {
             };
             self.announce_one(i, ev);
         }
+    }
+
+    /// Periodic DHT lookup + announce (never for private torrents).
+    fn dht_due(&mut self, now: Instant) {
+        if self.dht_running || now < self.next_dht || self.private() {
+            return;
+        }
+        let Some(dht) = self.shared.dht() else { return };
+        self.dht_running = true;
+        let ih = self.id;
+        let tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            let r = dht.get_peers(ih, true).await;
+            let _ = tx.send(Internal::DhtDone(r.peers));
+        });
     }
 
     fn announce_all(&mut self, ev: Event) {

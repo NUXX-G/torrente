@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use tokio::sync::{broadcast, oneshot, watch};
 
+use crate::dht::Dht;
 use crate::magnet::{random_peer_id, Magnet};
 use crate::metainfo::{InfoHash, Metainfo};
 use crate::pieces::Bitfield;
@@ -160,6 +161,7 @@ pub(crate) struct EngineShared {
     /// Bumped on every transport change so the accept loop drops the old one.
     transport_gen: watch::Sender<u64>,
     udp: RwLock<Option<Arc<UdpTracker>>>,
+    dht: RwLock<Option<Dht>>,
     settings: RwLock<EngineSettings>,
     pub limit_down: Arc<RateLimiter>,
     pub limit_up: Arc<RateLimiter>,
@@ -176,6 +178,9 @@ impl EngineShared {
     }
     pub fn udp_tracker(&self) -> Option<Arc<UdpTracker>> {
         self.udp.read().expect("udp lock").clone()
+    }
+    pub fn dht(&self) -> Option<Dht> {
+        self.dht.read().expect("dht lock").clone()
     }
 }
 
@@ -200,6 +205,7 @@ impl Engine {
             transport: RwLock::new(transport.clone()),
             transport_gen: watch::channel(0).0,
             udp: RwLock::new(None),
+            dht: RwLock::new(None),
             settings: RwLock::new(settings),
             limit_down: Arc::new(RateLimiter::new(0)),
             limit_up: Arc::new(RateLimiter::new(0)),
@@ -227,6 +233,20 @@ impl Engine {
 
     pub fn set_udp_tracker(&self, udp: Option<Arc<UdpTracker>>) {
         *self.shared.udp.write().expect("udp lock") = udp;
+    }
+
+    /// Plugs in (or removes) the DHT node. New peer connections advertise its port.
+    pub fn set_dht(&self, dht: Option<Dht>) {
+        self.shared
+            .settings
+            .write()
+            .expect("settings lock")
+            .dht_port = dht.as_ref().map(Dht::port);
+        *self.shared.dht.write().expect("dht lock") = dht;
+    }
+
+    pub fn dht(&self) -> Option<Dht> {
+        self.shared.dht()
     }
 
     fn watch_transport(&self, transport: Arc<dyn Transport>) {

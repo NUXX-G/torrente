@@ -182,3 +182,54 @@ async fn udp_tracker_announce() {
         r.as_ref().map(|r| (r.interval, r.peers.len()))
     );
 }
+
+/// Two DHT nodes over real I2P datagrams: ping, announce, and lookup.
+#[tokio::test(flavor = "multi_thread")]
+async fn dht_over_real_i2p() {
+    use torrente_bt::dht::{Dht, NodeAddr, SamDhtNet};
+    let Some(cfg) = live() else { return };
+    if std::env::var("TORRENTE_LIVE_DATAGRAMS").is_err() {
+        eprintln!("datagram live tests not enabled: skipping");
+        return;
+    }
+    let primary = || SessionOptions {
+        style: torrente_sam::SessionStyle::Primary,
+        tunnels: TunnelSettings {
+            inbound_length: 1,
+            outbound_length: 1,
+            inbound_quantity: 3,
+            outbound_quantity: 3,
+        },
+        ..SessionOptions::default()
+    };
+    let sa = Session::create(cfg.clone(), primary()).await.expect("primary A");
+    let sb = Session::create(cfg.clone(), primary()).await.expect("primary B");
+    let a = Dht::new(SamDhtNet::new(&sa, 7200).await.expect("dht A"), 7200);
+    let b = Dht::new(SamDhtNet::new(&sb, 7300).await.expect("dht B"), 7300);
+    let b_addr = NodeAddr {
+        hash: sb.destination().hash(),
+        dest: Some(Arc::new(sb.destination().clone())),
+        port: 7300,
+    };
+    // Lease sets take a while to publish: retry the first ping.
+    let t0 = std::time::Instant::now();
+    let mut ok = false;
+    for _ in 0..12 {
+        if a.ping(&b_addr).await {
+            ok = true;
+            break;
+        }
+    }
+    assert!(ok, "no DHT ping reply over I2P");
+    eprintln!("DHT ping answered after {:?}", t0.elapsed());
+    let ih = InfoHash(rand::random());
+    let r = a.get_peers(ih, true).await;
+    assert!(r.announced > 0, "{r:?}");
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let found = b.get_peers(ih, false).await;
+    assert!(
+        found.peers.iter().any(|p| p.hash() == sa.destination().hash()),
+        "{found:?}"
+    );
+    eprintln!("DHT announce + lookup over I2P in {:?}", t0.elapsed());
+}

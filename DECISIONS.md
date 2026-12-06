@@ -156,3 +156,32 @@ each section.
 - **Screenshots are rendered by the interface itself** (`snapshot::to_svg`, off-screen
   `TestBackend`), so README images are original by construction and reproducible.
 - **Paused torrents allocate nothing**; files are created/preallocated when data arrives.
+
+## Logo
+
+- `assets/logo.png` (1024×1024): a drawing of a pair of aviator sunglasses, supplied by the
+  project owner for use as the logo. It is a generic object, with no character, frame, quote or
+  title from any film or other work, so it meets the "no material from existing works" rule.
+  Smaller sizes (README header, icons for packages) are derived from it in phase 12.
+
+## DHT, PEX and UDP trackers (phase 5)
+
+- **I2P DHT implemented from the I2P BitTorrent page** (`crates/torrente-bt/src/dht.rs`):
+  queries are repliable datagrams (protocol 17) to `port`; responses, errors and
+  `announce_peer` are raw datagrams (protocol 18) to `rport = port + 1`; 54-byte compact
+  nodes; 32-byte compact peers in a `values` list; secure node IDs (hash bytes 0..4, then
+  hash 4..6 XOR port). The page marks the design "preliminary" and does not list message
+  types or token rules: we use BEP 5's ping / find_node / get_peers / announce_peer and
+  tokens. Because raw datagrams carry no sender, **an announce is attributed to the node the
+  token was issued to** (in a signed get_peers query), so a forged raw announce cannot
+  register someone else. Queries whose node ID breaks the secure-ID rule are ignored.
+- Bounded everything: 3000 nodes, 2000 torrents × 100 peers stored (45 min TTL), 20 000
+  tokens (10 min), 50 values per reply, 8 lookup rounds, α = 3, K = 8.
+- **Private torrents never use DHT or PEX** (BEP 27).
+- **PRIMARY session** when DHT or UDP trackers are enabled, with a fallback to a STREAM
+  session (no DHT/UDP) if the bridge refuses PRIMARY. Datagram ports are random per session
+  so two sessions are not linked by them. Known DHT nodes (hash + port, max 200) are kept in
+  the state store to bootstrap the next run.
+- **Simultaneous connections** (both peers dial at once, common with PEX/DHT): both sides keep
+  the connection opened by the peer with the lower destination hash; connection ids stop the
+  end of the dropped connection from removing the surviving one.
