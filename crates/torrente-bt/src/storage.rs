@@ -33,7 +33,12 @@ pub struct Storage {
     preallocate: bool,
     /// Cached open files: (handle, opened for writing).
     handles: Mutex<HashMap<usize, (File, bool)>>,
+    /// Pieces verified on disk: the only ones that may be read for uploading.
+    have: Mutex<Bitfield>,
 }
+
+/// Largest block a peer may request.
+pub const MAX_READ: u32 = 128 * 1024;
 
 impl std::fmt::Debug for Storage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -77,6 +82,7 @@ impl Storage {
             total_len: meta.total_length,
             preallocate,
             handles: Mutex::new(HashMap::new()),
+            have: Mutex::new(Bitfield::new(meta.num_pieces())),
         })
     }
 
@@ -184,11 +190,25 @@ impl Storage {
         Ok(buf)
     }
 
+    /// Marks pieces as verified on disk (after a check or a resume).
+    pub fn set_have(&self, bf: &Bitfield) {
+        *self.have.lock().expect("have lock") = bf.clone();
+    }
+
+    fn piece_size(&self, index: u32) -> u64 {
+        let start = index as u64 * self.piece_len;
+        self.total_len.saturating_sub(start).min(self.piece_len)
+    }
+
+    /// Writes a piece whose hash was already verified, then marks it readable.
     pub async fn write_piece(self: &Arc<Self>, index: u32, data: Vec<u8>) -> io::Result<Vec<u8>> {
         let me = self.clone();
-        tokio::task::spawn_blocking(move || me.write_piece_sync(index, &data).map(|_| data))
-            .await
-            .map_err(io::Error::other)?
+        let data =
+            tokio::task::spawn_blocking(move || me.write_piece_sync(index, &data).map(|_| data))
+                .await
+                .map_err(io::Error::other)??;
+        self.have.lock().expect("have lock").set(index);
+        Ok(data)
     }
 
     pub async fn read_block(
@@ -197,6 +217,13 @@ impl Storage {
         offset: u32,
         len: u32,
     ) -> io::Result<Vec<u8>> {
+        let valid = len > 0
+            && len <= MAX_READ
+            && offset as u64 + len as u64 <= self.piece_size(piece)
+            && self.have.lock().expect("have lock").get(piece);
+        if !valid {
+            return Err(io_err("invalid block request"));
+        }
         let me = self.clone();
         let start = piece as u64 * self.piece_len + offset as u64;
         tokio::task::spawn_blocking(move || me.read_sync(start, len as usize))
@@ -248,6 +275,7 @@ impl Storage {
                 }
             }
         }
+        self.set_have(&bf);
         bf
     }
 
@@ -336,6 +364,20 @@ mod tests {
         let s = Arc::new(Storage::new(dir.path(), &m, false).unwrap());
         assert_eq!(s.check(Arc::new(m.pieces.clone()), |_| {}).await.count(), 0);
         assert!(s.read_block(0, 0, 10).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn reads_only_verified_pieces_within_bounds() {
+        let d = vec![5u8; 100];
+        let m = Metainfo::from_bytes(&make_torrent(&[("x.bin", &d)], 64, &[])).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let s = Arc::new(Storage::new(dir.path(), &m, false).unwrap());
+        s.write_piece(0, d[..64].to_vec()).await.unwrap();
+        assert_eq!(s.read_block(0, 0, 64).await.unwrap(), d[..64]);
+        assert!(s.read_block(1, 0, 10).await.is_err(), "piece not verified");
+        assert!(s.read_block(0, 60, 10).await.is_err(), "beyond piece end");
+        assert!(s.read_block(0, 0, 0).await.is_err(), "empty");
+        assert!(s.read_block(0, 0, MAX_READ + 1).await.is_err(), "too large");
     }
 
     #[tokio::test]

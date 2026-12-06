@@ -1,0 +1,1871 @@
+//! The torrent actor: one task per torrent that owns its piece state, peers, trackers and
+//! statistics. Peer tasks and helper jobs talk to it through channels, so no lock is held
+//! across awaits and the logic stays sequential and testable.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use bytes::Bytes;
+use rand::seq::IndexedRandom;
+use sha1::{Digest, Sha1};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::Instant;
+
+use crate::engine::{EngineEvent, EngineShared};
+use crate::ext::{self, ExtHandshake, MetadataMsg};
+use crate::metainfo::{InfoHash, Metainfo};
+use crate::peer::{self, Limiters, PeerCmd, PeerCtx, PeerEvent, PeerStats};
+use crate::pieces::{Bitfield, BlockReq, BlockResult, PieceManager, Priority};
+use crate::ratelimit::{Meter, RateLimiter};
+use crate::storage::{hash_piece, Storage};
+use crate::tracker::{self, AnnounceRequest, Event};
+use crate::transport::{BoxStream, PeerAddr};
+use crate::wire::Handshake;
+
+const MAX_KNOWN_PEERS: usize = 2000;
+const MAX_CONNECTING: usize = 8;
+const CHOKE_INTERVAL: Duration = Duration::from_secs(10);
+const OPTIMISTIC_INTERVAL: Duration = Duration::from_secs(30);
+const PEX_INTERVAL: Duration = Duration::from_secs(60);
+const UPLOAD_SLOTS: usize = 4;
+const ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Per-file download priority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FilePriority {
+    Skip,
+    Normal,
+    High,
+}
+
+impl FilePriority {
+    pub fn to_u8(self) -> u8 {
+        match self {
+            FilePriority::Skip => 0,
+            FilePriority::Normal => 1,
+            FilePriority::High => 2,
+        }
+    }
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => FilePriority::Skip,
+            2 => FilePriority::High,
+            _ => FilePriority::Normal,
+        }
+    }
+    pub fn next(self) -> Self {
+        match self {
+            FilePriority::Normal => FilePriority::High,
+            FilePriority::High => FilePriority::Skip,
+            FilePriority::Skip => FilePriority::Normal,
+        }
+    }
+}
+
+/// Where a peer address came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerSource {
+    Tracker,
+    Pex,
+    Dht,
+    Incoming,
+    Manual,
+    Magnet,
+}
+
+impl PeerSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            PeerSource::Tracker => "tracker",
+            PeerSource::Pex => "pex",
+            PeerSource::Dht => "dht",
+            PeerSource::Incoming => "in",
+            PeerSource::Manual => "manual",
+            PeerSource::Magnet => "magnet",
+        }
+    }
+}
+
+/// Visible state of a torrent.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TorrentState {
+    FetchingMetadata,
+    Checking(f32),
+    Downloading,
+    Seeding,
+    /// All wanted files done, some files skipped.
+    Completed,
+    Paused,
+    Queued,
+    /// The kill switch is holding all traffic until I2P is back.
+    Blocked,
+    Error(String),
+}
+
+impl TorrentState {
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self,
+            TorrentState::Downloading
+                | TorrentState::Seeding
+                | TorrentState::Completed
+                | TorrentState::FetchingMetadata
+        )
+    }
+}
+
+/// Summary for lists (published once per second).
+#[derive(Debug, Clone)]
+pub struct TorrentSnapshot {
+    pub id: InfoHash,
+    pub name: String,
+    pub state: TorrentState,
+    /// Bytes of wanted files, and how many of them we have.
+    pub wanted_size: u64,
+    pub total_size: u64,
+    pub have_bytes: u64,
+    pub progress: f64,
+    pub downloaded: u64,
+    pub uploaded: u64,
+    pub down_rate: u64,
+    pub up_rate: u64,
+    pub peers: u32,
+    pub seeds: u32,
+    pub known_peers: u32,
+    pub eta: Option<Duration>,
+    pub ratio: f64,
+    pub sequential: bool,
+    pub save_dir: PathBuf,
+    pub private: bool,
+    pub added_at: u64,
+    pub completed_at: Option<u64>,
+    pub seeding_secs: u64,
+    pub user_paused: bool,
+    pub queued: bool,
+    pub down_limit: u64,
+    pub up_limit: u64,
+    pub num_files: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileDetail {
+    pub path: PathBuf,
+    pub size: u64,
+    pub done: u64,
+    pub priority: FilePriority,
+}
+
+#[derive(Debug, Clone)]
+pub struct PeerDetail {
+    pub addr: String,
+    pub source: PeerSource,
+    pub outgoing: bool,
+    pub progress: f64,
+    pub down_rate: u64,
+    pub up_rate: u64,
+    pub downloaded: u64,
+    pub uploaded: u64,
+    pub rtt_ms: u64,
+    pub queue: u32,
+    pub outstanding: u32,
+    /// D: we download (interested & unchoked), U: we upload, c/C: choked by/choking, i/I.
+    pub flags: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TrackerDetail {
+    pub url: String,
+    pub status: String,
+    pub seeders: Option<u32>,
+    pub leechers: Option<u32>,
+    pub last_peers: usize,
+    pub next_announce: Option<Duration>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TorrentDetail {
+    pub snapshot: TorrentSnapshot,
+    pub files: Vec<FileDetail>,
+    pub peers: Vec<PeerDetail>,
+    pub trackers: Vec<TrackerDetail>,
+    pub piece_length: u64,
+    pub num_pieces: u32,
+    pub have: Vec<u8>,
+    pub partial: Vec<(u32, u32, u32)>,
+    pub availability: Vec<u16>,
+    pub comment: Option<String>,
+    pub magnet: String,
+    pub hash_fails: u32,
+    pub wasted: u64,
+}
+
+/// What is needed to restore a torrent after a restart.
+#[derive(Debug, Clone)]
+pub struct ResumeData {
+    pub info_hash: InfoHash,
+    pub name: String,
+    pub torrent: Option<Vec<u8>>,
+    pub magnet: Option<String>,
+    pub save_dir: PathBuf,
+    pub have: Option<Vec<u8>>,
+    pub file_priorities: Vec<u8>,
+    pub sequential: bool,
+    pub paused: bool,
+    pub uploaded: u64,
+    pub downloaded: u64,
+    pub added_at: u64,
+    pub completed_at: Option<u64>,
+    pub seeding_secs: u64,
+    pub down_limit: u64,
+    pub up_limit: u64,
+    pub trackers: Vec<String>,
+}
+
+/// Commands to a torrent actor.
+pub enum TorrentCmd {
+    Pause,
+    Resume,
+    SetQueued(bool),
+    Recheck,
+    Stop(oneshot::Sender<()>, bool),
+    SetFilePriority(usize, FilePriority),
+    SetSequential(bool),
+    SetLimits(u64, u64),
+    AddPeers(Vec<PeerAddr>, PeerSource),
+    Incoming(BoxStream, PeerAddr, Handshake),
+    Detail(oneshot::Sender<TorrentDetail>),
+    Resume_(oneshot::Sender<ResumeData>),
+    AnnounceNow,
+}
+
+/// Results of helper jobs spawned by the actor.
+enum Internal {
+    Connected(PeerAddr, BoxStream, Handshake),
+    ConnectFailed([u8; 32], String),
+    PieceDone(u32, bool, u64),
+    CheckDone(Bitfield),
+    CheckProgress(u32),
+    Announced(usize, Result<tracker::AnnounceResponse, String>),
+}
+
+struct PeerEntry {
+    addr: PeerAddr,
+    tx: mpsc::Sender<PeerCmd>,
+    stats: Arc<PeerStats>,
+    bitfield: Option<Bitfield>,
+    pending_bitfield: Option<Bytes>,
+    outstanding: HashSet<BlockReq>,
+    peer_choking: bool,
+    peer_interested: bool,
+    am_choking: bool,
+    am_interested: bool,
+    ext: Option<ExtHandshake>,
+    source: PeerSource,
+    outgoing: bool,
+    connected_at: Instant,
+    pex_sent: HashSet<[u8; 32]>,
+    /// Upload bytes of this connection already added to the torrent meter.
+    up_seen: u64,
+}
+
+struct Known {
+    addr: PeerAddr,
+    source: PeerSource,
+    failures: u32,
+    next_try: Instant,
+}
+
+struct TrackerState {
+    url: String,
+    next: Instant,
+    interval: Duration,
+    announcing: bool,
+    started: bool,
+    failures: u32,
+    status: String,
+    seeders: Option<u32>,
+    leechers: Option<u32>,
+    last_peers: usize,
+}
+
+/// Metadata download for magnet links (BEP 9).
+struct MetaFetch {
+    size: Option<usize>,
+    pieces: Vec<Option<Vec<u8>>>,
+    requested: HashMap<u32, (Instant, [u8; 32])>,
+}
+
+pub(crate) struct Init {
+    pub info_hash: InfoHash,
+    pub name: String,
+    pub meta: Option<Arc<Metainfo>>,
+    pub save_dir: PathBuf,
+    pub trackers: Vec<String>,
+    pub peers: Vec<PeerAddr>,
+    pub paused: bool,
+    pub sequential: bool,
+    pub file_priorities: Vec<FilePriority>,
+    pub have: Option<Bitfield>,
+    pub uploaded: u64,
+    pub downloaded: u64,
+    pub added_at: u64,
+    pub completed_at: Option<u64>,
+    pub seeding_secs: u64,
+    pub down_limit: u64,
+    pub up_limit: u64,
+    pub magnet: Option<String>,
+}
+
+/// Handle kept by the engine.
+#[derive(Clone)]
+pub struct TorrentHandle {
+    pub tx: mpsc::Sender<TorrentCmd>,
+    pub snapshot: watch::Receiver<TorrentSnapshot>,
+}
+
+pub(crate) fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+struct Actor {
+    shared: Arc<EngineShared>,
+    id: InfoHash,
+    name: String,
+    meta: Option<Arc<Metainfo>>,
+    metadata_bytes: Option<Arc<Vec<u8>>>,
+    magnet: Option<String>,
+    save_dir: PathBuf,
+    storage: Option<Arc<Storage>>,
+    pm: Option<PieceManager>,
+    file_prio: Vec<FilePriority>,
+    completed_files: HashSet<usize>,
+    peers: HashMap<[u8; 32], PeerEntry>,
+    connecting: HashSet<[u8; 32]>,
+    known: HashMap<[u8; 32], Known>,
+    trackers: Vec<TrackerState>,
+    fetch: Option<MetaFetch>,
+    user_paused: bool,
+    queued: bool,
+    checking: Option<f32>,
+    error: Option<String>,
+    sequential: bool,
+    limiter_down: Arc<RateLimiter>,
+    limiter_up: Arc<RateLimiter>,
+    down: Meter,
+    up: Meter,
+    prev_downloaded: u64,
+    prev_uploaded: u64,
+    added_at: u64,
+    completed_at: Option<u64>,
+    seeding_secs: u64,
+    hash_fails: u32,
+    wasted: u64,
+    optimistic: Option<[u8; 32]>,
+    last_choke: Instant,
+    last_optimistic: Instant,
+    last_pex: Instant,
+    internal_tx: mpsc::UnboundedSender<Internal>,
+    peer_tx: mpsc::Sender<PeerEvent>,
+    snap_tx: watch::Sender<TorrentSnapshot>,
+    stopping: bool,
+}
+
+pub(crate) fn spawn(shared: Arc<EngineShared>, init: Init) -> TorrentHandle {
+    let (tx, cmd_rx) = mpsc::channel(64);
+    let (internal_tx, internal_rx) = mpsc::unbounded_channel();
+    let (peer_tx, peer_rx) = mpsc::channel(1024);
+    let placeholder = TorrentSnapshot {
+        id: init.info_hash,
+        name: init.name.clone(),
+        state: TorrentState::Queued,
+        wanted_size: 0,
+        total_size: 0,
+        have_bytes: 0,
+        progress: 0.0,
+        downloaded: init.downloaded,
+        uploaded: init.uploaded,
+        down_rate: 0,
+        up_rate: 0,
+        peers: 0,
+        seeds: 0,
+        known_peers: 0,
+        eta: None,
+        ratio: 0.0,
+        sequential: init.sequential,
+        save_dir: init.save_dir.clone(),
+        private: false,
+        added_at: init.added_at,
+        completed_at: init.completed_at,
+        seeding_secs: init.seeding_secs,
+        user_paused: init.paused,
+        queued: false,
+        down_limit: init.down_limit,
+        up_limit: init.up_limit,
+        num_files: 0,
+    };
+    let (snap_tx, snapshot) = watch::channel(placeholder);
+    let now = Instant::now();
+    let trackers = init
+        .trackers
+        .iter()
+        .map(|u| TrackerState {
+            url: u.clone(),
+            next: now,
+            interval: Duration::from_secs(1800),
+            announcing: false,
+            started: false,
+            failures: 0,
+            status: "waiting".into(),
+            seeders: None,
+            leechers: None,
+            last_peers: 0,
+        })
+        .collect();
+    let mut actor = Actor {
+        shared,
+        id: init.info_hash,
+        name: init.name,
+        meta: None,
+        metadata_bytes: None,
+        magnet: init.magnet,
+        save_dir: init.save_dir,
+        storage: None,
+        pm: None,
+        file_prio: init.file_priorities.clone(),
+        completed_files: HashSet::new(),
+        peers: HashMap::new(),
+        connecting: HashSet::new(),
+        known: HashMap::new(),
+        trackers,
+        fetch: None,
+        user_paused: init.paused,
+        queued: false,
+        checking: None,
+        error: None,
+        sequential: init.sequential,
+        limiter_down: Arc::new(RateLimiter::new(init.down_limit)),
+        limiter_up: Arc::new(RateLimiter::new(init.up_limit)),
+        down: Meter::default(),
+        up: Meter::default(),
+        prev_downloaded: init.downloaded,
+        prev_uploaded: init.uploaded,
+        added_at: init.added_at,
+        completed_at: init.completed_at,
+        seeding_secs: init.seeding_secs,
+        hash_fails: 0,
+        wasted: 0,
+        optimistic: None,
+        last_choke: now,
+        last_optimistic: now,
+        last_pex: now,
+        internal_tx,
+        peer_tx,
+        snap_tx,
+        stopping: false,
+    };
+    actor.add_known(init.peers, PeerSource::Magnet);
+    match init.meta {
+        Some(m) => actor.set_meta(m, init.have),
+        None => {
+            actor.fetch = Some(MetaFetch {
+                size: None,
+                pieces: Vec::new(),
+                requested: HashMap::new(),
+            })
+        }
+    }
+    tokio::spawn(actor.run(cmd_rx, internal_rx, peer_rx));
+    TorrentHandle { tx, snapshot }
+}
+
+impl Actor {
+    fn online(&self) -> bool {
+        *self.shared.online.borrow()
+    }
+
+    fn active(&self) -> bool {
+        !self.user_paused
+            && !self.queued
+            && self.checking.is_none()
+            && self.error.is_none()
+            && !self.stopping
+            && self.online()
+    }
+
+    fn private(&self) -> bool {
+        self.meta.as_ref().is_some_and(|m| m.private)
+    }
+
+    fn set_meta(&mut self, meta: Arc<Metainfo>, have: Option<Bitfield>) {
+        self.name = meta.name.clone();
+        if self.file_prio.len() != meta.files.len() {
+            self.file_prio = vec![FilePriority::Normal; meta.files.len()];
+        }
+        let storage = match Storage::new(&self.save_dir, &meta, self.shared.settings().preallocate)
+        {
+            Ok(s) => Arc::new(s),
+            Err(e) => {
+                self.error = Some(format!("storage: {e}"));
+                self.meta = Some(meta);
+                return;
+            }
+        };
+        let mut pm = PieceManager::new(
+            meta.num_pieces(),
+            meta.piece_length,
+            meta.total_length,
+            self.shared.settings().cache_bytes,
+        );
+        self.metadata_bytes = Some(Arc::new(meta.info_bytes.clone()));
+        self.meta = Some(meta.clone());
+        self.storage = Some(storage.clone());
+        let have_valid = have.filter(|h| h.len() == meta.num_pieces());
+        match have_valid {
+            Some(h) => {
+                storage.set_have(&h);
+                pm.set_have(h);
+                self.pm = Some(pm);
+                self.apply_priorities();
+                self.mark_completed_files(false);
+            }
+            None => {
+                self.pm = Some(pm);
+                self.apply_priorities();
+                // Check existing data only if something is on disk.
+                let any = (0..meta.files.len()).any(|i| storage.on_disk_len(i) > 0);
+                if any {
+                    self.start_check();
+                }
+            }
+        }
+        // Peers connected during metadata fetch learn the metadata now.
+        let bf = self.pm.as_ref().map(|p| p.have().clone());
+        for (k, p) in self.peers.iter_mut() {
+            let _ = p.tx.try_send(PeerCmd::MetaReady {
+                storage: storage.clone(),
+                metadata: self.metadata_bytes.clone().expect("metadata"),
+                bitfield: bf.clone().expect("pm"),
+            });
+            if let Some(raw) = p.pending_bitfield.take() {
+                p.bitfield = Bitfield::from_bytes(&raw, meta.num_pieces());
+            }
+            if p.bitfield.is_none() {
+                p.bitfield = Some(Bitfield::new(meta.num_pieces()));
+            }
+            let _ = k;
+        }
+        let bfs: Vec<Bitfield> = self
+            .peers
+            .values()
+            .filter_map(|p| p.bitfield.clone())
+            .collect();
+        if let Some(pm) = self.pm.as_mut() {
+            for b in &bfs {
+                pm.peer_bitfield(b);
+            }
+        }
+        self.update_all_interest();
+    }
+
+    fn apply_priorities(&mut self) {
+        let (Some(meta), Some(pm)) = (&self.meta, self.pm.as_mut()) else {
+            return;
+        };
+        let mut prio = vec![Priority::Skip; meta.num_pieces() as usize];
+        for (fi, f) in meta.files.iter().enumerate() {
+            if f.padding {
+                continue;
+            }
+            let p = match self
+                .file_prio
+                .get(fi)
+                .copied()
+                .unwrap_or(FilePriority::Normal)
+            {
+                FilePriority::Skip => continue,
+                FilePriority::Normal => Priority::Normal,
+                FilePriority::High => Priority::High,
+            };
+            if let Some((a, b)) = meta.pieces_for_file(fi) {
+                for i in a..=b {
+                    if p > prio[i as usize] {
+                        prio[i as usize] = p;
+                    }
+                }
+            }
+        }
+        pm.set_priorities(prio);
+    }
+
+    fn start_check(&mut self) {
+        let (Some(storage), Some(meta)) = (self.storage.clone(), self.meta.clone()) else {
+            return;
+        };
+        self.checking = Some(0.0);
+        self.close_all_peers();
+        let tx = self.internal_tx.clone();
+        let hashes = Arc::new(meta.pieces.clone());
+        tokio::spawn(async move {
+            let ptx = tx.clone();
+            let bf = storage
+                .check(hashes, move |i| {
+                    let _ = ptx.send(Internal::CheckProgress(i));
+                })
+                .await;
+            let _ = tx.send(Internal::CheckDone(bf));
+        });
+    }
+
+    fn close_all_peers(&mut self) {
+        for p in self.peers.values() {
+            let _ = p.tx.try_send(PeerCmd::Close);
+        }
+    }
+
+    fn add_known(&mut self, peers: Vec<PeerAddr>, source: PeerSource) {
+        let me = self.shared.transport().local().hash();
+        let now = Instant::now();
+        for p in peers {
+            let h = p.hash();
+            if h == me {
+                continue;
+            }
+            let full = self.known.len() >= MAX_KNOWN_PEERS;
+            match self.known.get_mut(&h) {
+                Some(k) => {
+                    k.addr = k.addr.clone().richer(p);
+                    if source == PeerSource::Manual {
+                        k.next_try = now;
+                        k.failures = 0;
+                    }
+                }
+                None if !full => {
+                    self.known.insert(
+                        h,
+                        Known {
+                            addr: p,
+                            source,
+                            failures: 0,
+                            next_try: now,
+                        },
+                    );
+                }
+                None => {}
+            }
+        }
+    }
+
+    async fn run(
+        mut self,
+        mut cmd_rx: mpsc::Receiver<TorrentCmd>,
+        mut internal_rx: mpsc::UnboundedReceiver<Internal>,
+        mut peer_rx: mpsc::Receiver<PeerEvent>,
+    ) {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut online = self.shared.online.clone();
+        let mut stop_reply: Option<(oneshot::Sender<()>, bool)> = None;
+        loop {
+            tokio::select! {
+                cmd = cmd_rx.recv() => {
+                    let Some(cmd) = cmd else { break };
+                    if let TorrentCmd::Stop(reply, delete) = cmd {
+                        stop_reply = Some((reply, delete));
+                        break;
+                    }
+                    self.handle_cmd(cmd);
+                }
+                Some(ev) = peer_rx.recv() => self.handle_peer(ev),
+                Some(i) = internal_rx.recv() => self.handle_internal(i),
+                changed = online.changed() => {
+                    if changed.is_err() { break; }
+                    if !*online.borrow() {
+                        // Kill switch: drop every connection immediately.
+                        self.close_all_peers();
+                        if let Some(pm) = self.pm.as_mut() { pm.reset_requests(); }
+                    } else {
+                        // Session back: announce and reconnect right away.
+                        let now = Instant::now();
+                        for t in &mut self.trackers { t.next = now; }
+                        for k in self.known.values_mut() { k.next_try = now; k.failures = 0; }
+                    }
+                }
+                _ = tick.tick() => self.on_tick(),
+            }
+        }
+        self.stopping = true;
+        self.close_all_peers();
+        // Best-effort "stopped" announce, without waiting for it.
+        self.announce_all(Event::Stopped);
+        if let Some((reply, delete)) = stop_reply {
+            if let Some(s) = &self.storage {
+                s.close();
+                if delete {
+                    let _ = s.delete_files();
+                }
+            }
+            let _ = reply.send(());
+        }
+    }
+
+    fn handle_cmd(&mut self, cmd: TorrentCmd) {
+        match cmd {
+            TorrentCmd::Pause => {
+                self.user_paused = true;
+                self.close_all_peers();
+                self.announce_all(Event::Stopped);
+            }
+            TorrentCmd::Resume => {
+                self.user_paused = false;
+                self.error = None;
+                for t in &mut self.trackers {
+                    t.next = Instant::now();
+                    t.started = false;
+                }
+            }
+            TorrentCmd::SetQueued(q) => {
+                if q != self.queued {
+                    self.queued = q;
+                    if q {
+                        self.close_all_peers();
+                    } else {
+                        for t in &mut self.trackers {
+                            t.next = Instant::now();
+                        }
+                    }
+                }
+            }
+            TorrentCmd::Recheck => self.start_check(),
+            TorrentCmd::Stop(..) => {}
+            TorrentCmd::SetFilePriority(i, p) => {
+                if i < self.file_prio.len() {
+                    self.file_prio[i] = p;
+                    self.apply_priorities();
+                    self.update_all_interest();
+                }
+            }
+            TorrentCmd::SetSequential(s) => self.sequential = s,
+            TorrentCmd::SetLimits(d, u) => {
+                self.limiter_down.set_rate(d);
+                self.limiter_up.set_rate(u);
+            }
+            TorrentCmd::AddPeers(p, src) => {
+                if src == PeerSource::Pex || src == PeerSource::Dht {
+                    if !self.private() {
+                        self.add_known(p, src);
+                    }
+                } else {
+                    self.add_known(p, src);
+                }
+            }
+            TorrentCmd::Incoming(stream, addr, hs) => self.incoming(stream, addr, hs),
+            TorrentCmd::Detail(reply) => {
+                let _ = reply.send(self.detail());
+            }
+            TorrentCmd::Resume_(reply) => {
+                let _ = reply.send(self.resume_data());
+            }
+            TorrentCmd::AnnounceNow => {
+                for t in &mut self.trackers {
+                    t.next = Instant::now();
+                }
+            }
+        }
+    }
+
+    fn can_accept_peer(&self, key: &[u8; 32]) -> bool {
+        let s = self.shared.settings();
+        self.active()
+            && !self.peers.contains_key(key)
+            && self.peers.len() < s.max_peers_per_torrent
+            && self.shared.global_peers.load(Ordering::Relaxed) < s.max_peers_global
+    }
+
+    fn incoming(&mut self, mut stream: BoxStream, addr: PeerAddr, hs: Handshake) {
+        let key = addr.hash();
+        if !self.can_accept_peer(&key) {
+            return;
+        }
+        let our = Handshake::new(self.id, self.shared.peer_id);
+        let tx = self.internal_tx.clone();
+        // Reply to the handshake off the actor loop.
+        tokio::spawn(async move {
+            if crate::wire::write_handshake(&mut stream, &our)
+                .await
+                .is_ok()
+            {
+                let _ = tx.send(Internal::Connected(addr, stream, hs));
+            }
+        });
+        self.add_known(Vec::new(), PeerSource::Incoming);
+    }
+
+    fn start_peer(&mut self, addr: PeerAddr, stream: BoxStream, hs: Handshake, outgoing: bool) {
+        let key = addr.hash();
+        if self.peers.contains_key(&key) || !self.active() {
+            return;
+        }
+        let s = self.shared.settings();
+        let (tx, rx) = mpsc::channel(256);
+        let stats = Arc::new(PeerStats::default());
+        let ctx = PeerCtx {
+            key,
+            info_hash: self.id,
+            events: self.peer_tx.clone(),
+            online: self.shared.online.clone(),
+            limiters: Limiters {
+                global_down: self.shared.limit_down.clone(),
+                global_up: self.shared.limit_up.clone(),
+                torrent_down: self.limiter_down.clone(),
+                torrent_up: self.limiter_up.clone(),
+            },
+            stats: stats.clone(),
+            storage: self.storage.clone(),
+            metadata: self.metadata_bytes.clone(),
+            bitfield: self.pm.as_ref().map(|p| p.have().clone()),
+            pex: s.pex && !self.private(),
+            dht_port: if self.private() { None } else { s.dht_port },
+        };
+        self.shared.global_peers.fetch_add(1, Ordering::Relaxed);
+        tokio::spawn(peer::run(ctx, stream, hs.supports_extensions(), rx));
+        let source = self
+            .known
+            .get(&key)
+            .map(|k| k.source)
+            .unwrap_or(PeerSource::Incoming);
+        if let Some(k) = self.known.get_mut(&key) {
+            k.failures = 0;
+        } else if self.known.len() < MAX_KNOWN_PEERS {
+            self.known.insert(
+                key,
+                Known {
+                    addr: addr.clone(),
+                    source: PeerSource::Incoming,
+                    failures: 0,
+                    next_try: Instant::now(),
+                },
+            );
+        }
+        let n = self.meta.as_ref().map(|m| m.num_pieces());
+        self.peers.insert(
+            key,
+            PeerEntry {
+                addr,
+                tx,
+                stats,
+                bitfield: n.map(Bitfield::new),
+                pending_bitfield: None,
+                outstanding: HashSet::new(),
+                peer_choking: true,
+                peer_interested: false,
+                am_choking: true,
+                am_interested: false,
+                ext: None,
+                source,
+                outgoing,
+                connected_at: Instant::now(),
+                pex_sent: HashSet::new(),
+                up_seen: 0,
+            },
+        );
+    }
+
+    fn handle_internal(&mut self, i: Internal) {
+        match i {
+            Internal::Connected(addr, stream, hs) => {
+                self.connecting.remove(&addr.hash());
+                if self.can_accept_peer(&addr.hash()) {
+                    let outgoing = self.known.contains_key(&addr.hash());
+                    self.start_peer(addr, stream, hs, outgoing);
+                }
+            }
+            Internal::ConnectFailed(key, _e) => {
+                self.connecting.remove(&key);
+                if let Some(k) = self.known.get_mut(&key) {
+                    k.failures += 1;
+                    let backoff = 60u64.saturating_mul(1 << k.failures.min(6));
+                    k.next_try = Instant::now() + Duration::from_secs(backoff);
+                    if k.failures > 8 {
+                        self.known.remove(&key);
+                    }
+                }
+            }
+            Internal::PieceDone(index, ok, len) => self.piece_done(index, ok, len),
+            Internal::CheckProgress(i) => {
+                if let (Some(c), Some(m)) = (self.checking.as_mut(), &self.meta) {
+                    *c = (*c).max((i + 1) as f32 / m.num_pieces().max(1) as f32);
+                }
+            }
+            Internal::CheckDone(bf) => {
+                self.checking = None;
+                if let Some(pm) = self.pm.as_mut() {
+                    pm.set_have(bf);
+                }
+                self.completed_files.clear();
+                self.mark_completed_files(false);
+                if let Some(pm) = &self.pm {
+                    if pm.is_complete() && self.completed_at.is_none() {
+                        self.completed_at = Some(unix_now());
+                    }
+                }
+            }
+            Internal::Announced(idx, res) => self.announced(idx, res),
+        }
+    }
+
+    fn handle_peer(&mut self, ev: PeerEvent) {
+        match ev {
+            PeerEvent::Bitfield(key, raw) => {
+                let n = self.meta.as_ref().map(|m| m.num_pieces());
+                if let Some(p) = self.peers.get_mut(&key) {
+                    match n {
+                        Some(n) => {
+                            if let Some(bf) = Bitfield::from_bytes(&raw, n) {
+                                if let Some(pm) = self.pm.as_mut() {
+                                    if let Some(old) = &p.bitfield {
+                                        pm.peer_gone(old);
+                                    }
+                                    pm.peer_bitfield(&bf);
+                                }
+                                p.bitfield = Some(bf);
+                            }
+                        }
+                        None => p.pending_bitfield = Some(raw),
+                    }
+                }
+                self.update_interest(&key);
+            }
+            PeerEvent::HaveAll(key) => {
+                if let (Some(p), Some(m)) = (self.peers.get_mut(&key), &self.meta) {
+                    let bf = Bitfield::full(m.num_pieces());
+                    if let Some(pm) = self.pm.as_mut() {
+                        pm.peer_bitfield(&bf);
+                    }
+                    p.bitfield = Some(bf);
+                }
+                self.update_interest(&key);
+            }
+            PeerEvent::Have(key, i) => {
+                if let Some(p) = self.peers.get_mut(&key) {
+                    if let Some(bf) = p.bitfield.as_mut() {
+                        if bf.set(i) {
+                            if let Some(pm) = self.pm.as_mut() {
+                                pm.peer_have(i);
+                            }
+                        }
+                    }
+                    let wanted = self.pm.as_ref().is_some_and(|pm| pm.wanted(i));
+                    if wanted && !p.am_interested {
+                        p.am_interested = true;
+                        let _ = p.tx.try_send(PeerCmd::Interested(true));
+                    }
+                }
+            }
+            PeerEvent::Choked(key, c) => {
+                if let Some(p) = self.peers.get_mut(&key) {
+                    p.peer_choking = c;
+                }
+            }
+            PeerEvent::Interested(key, i) => {
+                if let Some(p) = self.peers.get_mut(&key) {
+                    p.peer_interested = i;
+                }
+            }
+            PeerEvent::Block {
+                key,
+                piece,
+                offset,
+                data,
+            } => self.on_block(key, piece, offset, data),
+            PeerEvent::WantBlocks(key, n) => {
+                let active = self.active();
+                let seq = self.sequential;
+                let Some(p) = self.peers.get_mut(&key) else {
+                    return;
+                };
+                let reqs = match (self.pm.as_mut(), &p.bitfield, active) {
+                    (Some(pm), Some(bf), true) => pm.pick(bf, n, seq, &p.outstanding),
+                    _ => Vec::new(),
+                };
+                if reqs.is_empty() {
+                    let _ = p.tx.try_send(PeerCmd::NoBlocks);
+                } else {
+                    p.outstanding.extend(reqs.iter().copied());
+                    if p.tx.try_send(PeerCmd::Requests(reqs.clone())).is_err() {
+                        for r in &reqs {
+                            p.outstanding.remove(r);
+                            if let Some(pm) = self.pm.as_mut() {
+                                pm.cancel(r);
+                            }
+                        }
+                    }
+                }
+            }
+            PeerEvent::Released(key, reqs) => {
+                if let Some(p) = self.peers.get_mut(&key) {
+                    for r in &reqs {
+                        if p.outstanding.remove(r) {
+                            if let Some(pm) = self.pm.as_mut() {
+                                pm.cancel(r);
+                            }
+                        }
+                    }
+                }
+            }
+            PeerEvent::Ext(key, h) => {
+                let size = h.metadata_size;
+                let has_ut = h.ut_metadata.is_some();
+                if let Some(p) = self.peers.get_mut(&key) {
+                    p.ext = Some(h);
+                }
+                if self.fetch.is_some() && has_ut {
+                    if let Some(sz) = size {
+                        self.metadata_start(sz);
+                    }
+                    self.metadata_request(key);
+                }
+            }
+            PeerEvent::Metadata(key, msg) => self.metadata_msg(key, msg),
+            PeerEvent::Pex(_, peers) => {
+                if !self.private() {
+                    self.add_known(peers, PeerSource::Pex);
+                }
+            }
+            PeerEvent::DhtPort(key, port) => {
+                if let Some(p) = self.peers.get(&key) {
+                    let _ = self.shared.events.send(EngineEvent::DhtNode {
+                        addr: p.addr.clone(),
+                        port,
+                    });
+                }
+            }
+            PeerEvent::Closed {
+                key, outstanding, ..
+            } => {
+                if let Some(p) = self.peers.remove(&key) {
+                    self.shared.global_peers.fetch_sub(1, Ordering::Relaxed);
+                    if let Some(pm) = self.pm.as_mut() {
+                        for r in outstanding.iter().chain(p.outstanding.iter()) {
+                            pm.cancel(r);
+                        }
+                        if let Some(bf) = &p.bitfield {
+                            pm.peer_gone(bf);
+                        }
+                    }
+                    if let Some(k) = self.known.get_mut(&key) {
+                        // Short-lived connections get a back-off before retrying.
+                        let lived = p.connected_at.elapsed();
+                        if lived < Duration::from_secs(60) {
+                            k.failures += 1;
+                        }
+                        k.next_try = Instant::now() + Duration::from_secs(60);
+                    }
+                    if let Some(f) = self.fetch.as_mut() {
+                        f.requested.retain(|_, (_, k)| *k != key);
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_block(&mut self, key: [u8; 32], piece: u32, offset: u32, data: Bytes) {
+        let Some(pm) = self.pm.as_mut() else { return };
+        let req = BlockReq {
+            piece,
+            offset,
+            len: data.len() as u32,
+        };
+        if let Some(p) = self.peers.get_mut(&key) {
+            p.outstanding.remove(&req);
+        }
+        let len = data.len() as u64;
+        match pm.on_block(piece, offset, &data) {
+            BlockResult::Unexpected => {
+                self.wasted += len;
+            }
+            res => {
+                self.down.add(len);
+                // Endgame: cancel duplicates of this block at other peers.
+                for (k, p) in self.peers.iter_mut() {
+                    if *k != key && p.outstanding.remove(&req) {
+                        let _ = p.tx.try_send(PeerCmd::Cancel(req));
+                    }
+                }
+                if let BlockResult::Complete(buf) = res {
+                    self.verify_piece(piece, buf);
+                }
+            }
+        }
+    }
+
+    fn verify_piece(&mut self, index: u32, data: Vec<u8>) {
+        let (Some(meta), Some(storage)) = (self.meta.clone(), self.storage.clone()) else {
+            return;
+        };
+        let tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            let len = data.len() as u64;
+            let (data, h) = hash_piece(data).await;
+            let ok = h == meta.pieces[index as usize];
+            let ok = ok && storage.write_piece(index, data).await.is_ok();
+            let _ = tx.send(Internal::PieceDone(index, ok, len));
+        });
+    }
+
+    fn piece_done(&mut self, index: u32, ok: bool, len: u64) {
+        let Some(pm) = self.pm.as_mut() else { return };
+        pm.piece_verified(index, ok);
+        if !ok {
+            self.hash_fails += 1;
+            self.wasted += len;
+            return;
+        }
+        for p in self.peers.values() {
+            let has = p.bitfield.as_ref().is_some_and(|b| b.get(index));
+            if !has {
+                let _ = p.tx.try_send(PeerCmd::Have(index));
+            }
+        }
+        self.mark_completed_files(true);
+        let complete = self.pm.as_ref().is_some_and(|pm| pm.is_complete());
+        if complete && self.completed_at.is_none() {
+            self.completed_at = Some(unix_now());
+            let _ = self.shared.events.send(EngineEvent::TorrentCompleted {
+                id: self.id,
+                name: self.name.clone(),
+            });
+            self.announce_all(Event::Completed);
+            self.update_all_interest();
+        }
+    }
+
+    /// Emits FileCompleted for files whose pieces are all verified.
+    fn mark_completed_files(&mut self, emit: bool) {
+        let (Some(meta), Some(pm)) = (&self.meta, &self.pm) else {
+            return;
+        };
+        for (fi, f) in meta.files.iter().enumerate() {
+            if f.padding || self.completed_files.contains(&fi) {
+                continue;
+            }
+            let done = match meta.pieces_for_file(fi) {
+                Some((a, b)) => (a..=b).all(|i| pm.have().get(i)),
+                None => true,
+            };
+            if done {
+                self.completed_files.insert(fi);
+                if emit {
+                    let path = self
+                        .storage
+                        .as_ref()
+                        .and_then(|s| s.file_path(fi).map(|p| p.to_path_buf()))
+                        .unwrap_or_default();
+                    let _ = self.shared.events.send(EngineEvent::FileCompleted {
+                        id: self.id,
+                        index: fi,
+                        path,
+                    });
+                }
+            }
+        }
+    }
+
+    fn peer_is_interesting(&self, bf: &Bitfield) -> bool {
+        let Some(pm) = &self.pm else { return false };
+        bf.iter_set().any(|i| pm.wanted(i))
+    }
+
+    fn update_interest(&mut self, key: &[u8; 32]) {
+        let interesting = self
+            .peers
+            .get(key)
+            .and_then(|p| p.bitfield.as_ref())
+            .map(|bf| self.peer_is_interesting(bf))
+            .unwrap_or(false);
+        if let Some(p) = self.peers.get_mut(key) {
+            if p.am_interested != interesting {
+                p.am_interested = interesting;
+                let _ = p.tx.try_send(PeerCmd::Interested(interesting));
+            }
+        }
+    }
+
+    fn update_all_interest(&mut self) {
+        let keys: Vec<[u8; 32]> = self.peers.keys().copied().collect();
+        for k in keys {
+            self.update_interest(&k);
+        }
+    }
+
+    // ---- metadata (magnet) ----
+
+    fn metadata_start(&mut self, size: usize) {
+        let Some(f) = self.fetch.as_mut() else { return };
+        if f.size.is_none() && size > 0 && size <= ext::MAX_METADATA {
+            f.size = Some(size);
+            f.pieces = vec![None; size.div_ceil(ext::METADATA_PIECE)];
+        }
+    }
+
+    fn metadata_request(&mut self, key: [u8; 32]) {
+        let Some(f) = self.fetch.as_mut() else { return };
+        let now = Instant::now();
+        // Expire stale requests.
+        f.requested
+            .retain(|_, (t, _)| now.duration_since(*t) < Duration::from_secs(60));
+        let missing: Vec<u32> = (0..f.pieces.len() as u32)
+            .filter(|i| f.pieces[*i as usize].is_none() && !f.requested.contains_key(i))
+            .take(4)
+            .collect();
+        let Some(p) = self.peers.get(&key) else {
+            return;
+        };
+        for i in missing {
+            if p.tx.try_send(PeerCmd::RequestMetadata(i)).is_ok() {
+                f.requested.insert(i, (now, key));
+            }
+        }
+    }
+
+    fn metadata_msg(&mut self, key: [u8; 32], msg: MetadataMsg) {
+        match msg {
+            MetadataMsg::Data {
+                piece,
+                total_size,
+                data,
+            } => {
+                self.metadata_start(total_size);
+                let Some(f) = self.fetch.as_mut() else { return };
+                if f.size != Some(total_size) {
+                    return;
+                }
+                let idx = piece as usize;
+                let expected = (total_size - (idx * ext::METADATA_PIECE).min(total_size))
+                    .min(ext::METADATA_PIECE);
+                if idx >= f.pieces.len() || data.len() != expected {
+                    return;
+                }
+                f.pieces[idx] = Some(data);
+                f.requested.remove(&piece);
+                if f.pieces.iter().all(Option::is_some) {
+                    let info: Vec<u8> = f.pieces.iter().flatten().flatten().copied().collect();
+                    let hash: [u8; 20] = Sha1::digest(&info).into();
+                    if hash == self.id.0 {
+                        match Metainfo::from_info_bytes(&info) {
+                            Ok(mut m) => {
+                                m.trackers =
+                                    vec![self.trackers.iter().map(|t| t.url.clone()).collect()];
+                                self.fetch = None;
+                                let m = Arc::new(m);
+                                let _ = self.shared.events.send(EngineEvent::MetadataReceived {
+                                    id: self.id,
+                                    name: m.name.clone(),
+                                    torrent: m.to_torrent_bytes(),
+                                });
+                                self.set_meta(m, None);
+                            }
+                            Err(e) => {
+                                self.error = Some(format!("invalid metadata: {e}"));
+                                self.fetch = None;
+                            }
+                        }
+                    } else {
+                        // Corrupt or malicious metadata: start over.
+                        f.pieces.iter_mut().for_each(|p| *p = None);
+                    }
+                } else {
+                    self.metadata_request(key);
+                }
+            }
+            MetadataMsg::Reject(p) => {
+                if let Some(f) = self.fetch.as_mut() {
+                    f.requested.remove(&p);
+                }
+            }
+            MetadataMsg::Request(_) => {}
+        }
+    }
+
+    // ---- periodic work ----
+
+    fn on_tick(&mut self) {
+        self.down.tick(Duration::from_secs(1));
+        self.up.tick(Duration::from_secs(1));
+        // The torrent upload meter accumulates what each connection sent since last tick.
+        let mut delta = 0;
+        for p in self.peers.values_mut() {
+            let t = p.stats.up.total();
+            delta += t.saturating_sub(p.up_seen);
+            p.up_seen = t;
+        }
+        self.up.add(delta);
+        let now = Instant::now();
+        if self.active() {
+            if self.pm.as_ref().is_some_and(|p| p.is_seed()) {
+                self.seeding_secs += 1;
+            }
+            if now.duration_since(self.last_choke) >= CHOKE_INTERVAL {
+                self.last_choke = now;
+                self.choke_round(now);
+            }
+            self.connect_more();
+            self.announce_due();
+            if now.duration_since(self.last_pex) >= PEX_INTERVAL {
+                self.last_pex = now;
+                self.send_pex();
+            }
+            if self.fetch.is_some() {
+                let keys: Vec<[u8; 32]> = self
+                    .peers
+                    .iter()
+                    .filter(|(_, p)| p.ext.as_ref().is_some_and(|e| e.ut_metadata.is_some()))
+                    .map(|(k, _)| *k)
+                    .collect();
+                for k in keys {
+                    self.metadata_request(k);
+                }
+            }
+        }
+        self.publish();
+    }
+
+    fn choke_round(&mut self, now: Instant) {
+        let seeding = self.pm.as_ref().is_none_or(|p| p.is_complete());
+        let mut cands: Vec<([u8; 32], u64)> = self
+            .peers
+            .iter()
+            .filter(|(_, p)| p.peer_interested)
+            .map(|(k, p)| {
+                let r = if seeding {
+                    p.stats.up.rate()
+                } else {
+                    p.stats.down.rate()
+                };
+                (*k, r)
+            })
+            .collect();
+        cands.sort_by(|a, b| b.1.cmp(&a.1));
+        let mut unchoke: HashSet<[u8; 32]> = cands
+            .iter()
+            .take(UPLOAD_SLOTS - 1)
+            .map(|(k, _)| *k)
+            .collect();
+        if now.duration_since(self.last_optimistic) >= OPTIMISTIC_INTERVAL
+            || self.optimistic.is_none()
+        {
+            self.last_optimistic = now;
+            let choked: Vec<[u8; 32]> = cands
+                .iter()
+                .map(|(k, _)| *k)
+                .filter(|k| !unchoke.contains(k))
+                .collect();
+            self.optimistic = choked.choose(&mut rand::rng()).copied();
+        }
+        if let Some(o) = self.optimistic {
+            if self.peers.contains_key(&o) {
+                unchoke.insert(o);
+            }
+        }
+        for (k, p) in self.peers.iter_mut() {
+            let choke = !unchoke.contains(k);
+            if choke != p.am_choking {
+                p.am_choking = choke;
+                let _ = p.tx.try_send(PeerCmd::Choke(choke));
+            }
+        }
+    }
+
+    fn connect_more(&mut self) {
+        if self.pm.as_ref().is_some_and(|p| p.is_seed()) && self.fetch.is_none() {
+            // Seeds wait for leechers to connect, plus a few outgoing for availability.
+            if self.peers.len() >= 4 {
+                return;
+            }
+        }
+        let s = self.shared.settings();
+        let room = s
+            .max_peers_per_torrent
+            .saturating_sub(self.peers.len() + self.connecting.len());
+        let global_room = s
+            .max_peers_global
+            .saturating_sub(self.shared.global_peers.load(Ordering::Relaxed));
+        let slots = room
+            .min(global_room)
+            .min(MAX_CONNECTING.saturating_sub(self.connecting.len()));
+        if slots == 0 {
+            // At the limit: replace the worst peer if better candidates are waiting.
+            self.maybe_replace_worst();
+            return;
+        }
+        let now = Instant::now();
+        let mut cands: Vec<(&[u8; 32], &Known)> = self
+            .known
+            .iter()
+            .filter(|(k, kn)| {
+                kn.next_try <= now && !self.peers.contains_key(*k) && !self.connecting.contains(*k)
+            })
+            .collect();
+        cands.sort_by_key(|(_, k)| k.failures);
+        let picked: Vec<PeerAddr> = cands
+            .iter()
+            .take(slots)
+            .map(|(_, k)| k.addr.clone())
+            .collect();
+        for addr in picked {
+            let key = addr.hash();
+            self.connecting.insert(key);
+            if let Some(k) = self.known.get_mut(&key) {
+                k.next_try = now + Duration::from_secs(120);
+            }
+            let transport = self.shared.transport();
+            let tx = self.internal_tx.clone();
+            let id = self.id;
+            let our_id = self.shared.peer_id;
+            tokio::spawn(async move {
+                let res = async {
+                    let mut s =
+                        tokio::time::timeout(Duration::from_secs(150), transport.connect(&addr))
+                            .await
+                            .map_err(|_| {
+                                std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timeout")
+                            })??;
+                    let hs = peer::handshake_outgoing(&mut s, id, our_id).await?;
+                    Ok::<_, std::io::Error>((s, hs))
+                }
+                .await;
+                let _ = match res {
+                    Ok((s, hs)) => tx.send(Internal::Connected(addr, s, hs)),
+                    Err(e) => tx.send(Internal::ConnectFailed(key, e.to_string())),
+                };
+            });
+        }
+    }
+
+    fn maybe_replace_worst(&mut self) {
+        let now = Instant::now();
+        let waiting = self
+            .known
+            .iter()
+            .any(|(k, kn)| kn.failures == 0 && kn.next_try <= now && !self.peers.contains_key(k));
+        if !waiting || self.peers.len() < 4 {
+            return;
+        }
+        // Only every ~60 s: pick the slowest peer connected for more than 2 minutes.
+        if now.duration_since(self.last_choke) > Duration::from_secs(1) {
+            return;
+        }
+        let worst = self
+            .peers
+            .iter()
+            .filter(|(_, p)| now.duration_since(p.connected_at) > Duration::from_secs(120))
+            .min_by_key(|(_, p)| p.stats.down.rate() + p.stats.up.rate())
+            .map(|(k, _)| *k);
+        if let Some(k) = worst {
+            if let Some(p) = self.peers.get(&k) {
+                if p.stats.down.rate() + p.stats.up.rate() < 1024 {
+                    let _ = p.tx.try_send(PeerCmd::Close);
+                }
+            }
+        }
+    }
+
+    fn send_pex(&mut self) {
+        if self.private() || !self.shared.settings().pex {
+            return;
+        }
+        let current: HashSet<[u8; 32]> = self.peers.keys().copied().collect();
+        for (k, p) in self.peers.iter_mut() {
+            if p.ext.as_ref().and_then(|e| e.i2p_pex).is_none() {
+                continue;
+            }
+            let added: Vec<[u8; 32]> = current
+                .iter()
+                .filter(|h| *h != k && !p.pex_sent.contains(*h))
+                .take(ext::MAX_PEX_PEERS)
+                .copied()
+                .collect();
+            let dropped: Vec<[u8; 32]> = p
+                .pex_sent
+                .iter()
+                .filter(|h| !current.contains(*h))
+                .take(ext::MAX_PEX_PEERS)
+                .copied()
+                .collect();
+            if added.is_empty() && dropped.is_empty() {
+                continue;
+            }
+            for h in &added {
+                p.pex_sent.insert(*h);
+            }
+            for h in &dropped {
+                p.pex_sent.remove(h);
+            }
+            let _ = p.tx.try_send(PeerCmd::Pex { added, dropped });
+        }
+    }
+
+    fn announce_request(&self, event: Event) -> AnnounceRequest {
+        let (left, downloaded) = match &self.pm {
+            Some(pm) => (pm.bytes_left(), self.prev_downloaded + self.down.total()),
+            None => (1, 0),
+        };
+        AnnounceRequest {
+            info_hash: self.id,
+            peer_id: self.shared.peer_id,
+            uploaded: self.prev_uploaded + self.up.total(),
+            downloaded,
+            left,
+            event,
+            num_want: 50,
+        }
+    }
+
+    fn announce_due(&mut self) {
+        if !self.online() {
+            return;
+        }
+        let now = Instant::now();
+        let due: Vec<usize> = self
+            .trackers
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| !t.announcing && t.next <= now)
+            .map(|(i, _)| i)
+            .collect();
+        for i in due {
+            let ev = if self.trackers[i].started {
+                Event::None
+            } else {
+                Event::Started
+            };
+            self.announce_one(i, ev);
+        }
+    }
+
+    fn announce_all(&mut self, ev: Event) {
+        if !self.online() {
+            return;
+        }
+        for i in 0..self.trackers.len() {
+            if ev == Event::Stopped && !self.trackers[i].started {
+                continue;
+            }
+            self.announce_one(i, ev);
+        }
+    }
+
+    fn announce_one(&mut self, idx: usize, event: Event) {
+        let req = self.announce_request(event);
+        let t = &mut self.trackers[idx];
+        t.announcing = true;
+        t.status = "announcing".into();
+        if event == Event::Started {
+            t.started = true;
+        }
+        if event == Event::Stopped {
+            t.started = false;
+        }
+        let url = t.url.clone();
+        let transport = self.shared.transport();
+        let udp = self.shared.udp_tracker();
+        let tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            let res = if url.starts_with("udp://") {
+                match udp {
+                    Some(u) => u.announce(&url, &req).await.map_err(|e| e.to_string()),
+                    None => Err("UDP trackers need SAM 3.3 datagrams".to_string()),
+                }
+            } else {
+                tracker::http_announce(transport.as_ref(), &url, &req, ANNOUNCE_TIMEOUT)
+                    .await
+                    .map_err(|e| e.to_string())
+            };
+            let _ = tx.send(Internal::Announced(idx, res));
+        });
+    }
+
+    fn announced(&mut self, idx: usize, res: Result<tracker::AnnounceResponse, String>) {
+        let Some(t) = self.trackers.get_mut(idx) else {
+            return;
+        };
+        t.announcing = false;
+        match res {
+            Ok(r) => {
+                t.failures = 0;
+                t.interval = r.min_interval.map_or(r.interval, |m| r.interval.max(m));
+                t.next = Instant::now() + t.interval;
+                t.seeders = r.seeders;
+                t.leechers = r.leechers;
+                t.last_peers = r.peers.len();
+                t.status = match &r.warning {
+                    Some(w) => format!("ok ({w})"),
+                    None => "ok".into(),
+                };
+                self.add_known(r.peers, PeerSource::Tracker);
+            }
+            Err(e) => {
+                t.failures += 1;
+                let backoff = 60u64.saturating_mul(1 << t.failures.min(6)).min(3600);
+                t.next = Instant::now() + Duration::from_secs(backoff);
+                t.status = format!("error: {}", e.chars().take(120).collect::<String>());
+            }
+        }
+    }
+
+    // ---- reporting ----
+
+    fn state(&self) -> TorrentState {
+        if let Some(e) = &self.error {
+            return TorrentState::Error(e.clone());
+        }
+        if let Some(c) = self.checking {
+            return TorrentState::Checking(c);
+        }
+        if self.user_paused {
+            return TorrentState::Paused;
+        }
+        if self.queued {
+            return TorrentState::Queued;
+        }
+        if !self.online() {
+            return TorrentState::Blocked;
+        }
+        if self.fetch.is_some() {
+            return TorrentState::FetchingMetadata;
+        }
+        match &self.pm {
+            Some(pm) if pm.is_seed() => TorrentState::Seeding,
+            Some(pm) if pm.is_complete() => TorrentState::Completed,
+            _ => TorrentState::Downloading,
+        }
+    }
+
+    fn snapshot(&self) -> TorrentSnapshot {
+        let (wanted_size, have_bytes, total, left) = match (&self.pm, &self.meta) {
+            (Some(pm), Some(m)) => {
+                let left = pm.bytes_left();
+                let have = pm.bytes_have();
+                let wanted: u64 = (0..pm.num_pieces())
+                    .filter(|&i| pm.priority(i) != Priority::Skip)
+                    .map(|i| pm.piece_size(i) as u64)
+                    .sum();
+                (wanted, have, m.total_length, left)
+            }
+            _ => (0, 0, 0, 0),
+        };
+        let progress = if wanted_size > 0 {
+            1.0 - left as f64 / wanted_size as f64
+        } else if self.meta.is_some() {
+            1.0
+        } else {
+            0.0
+        };
+        let down_rate = self.down.rate();
+        let up_rate = self.up.rate();
+        let downloaded = self.prev_downloaded + self.down.total();
+        let uploaded = self.prev_uploaded + self.up.total();
+        let size_for_ratio =
+            downloaded.max(self.meta.as_ref().map(|m| m.total_length).unwrap_or(0));
+        TorrentSnapshot {
+            id: self.id,
+            name: self.name.clone(),
+            state: self.state(),
+            wanted_size,
+            total_size: total,
+            have_bytes,
+            progress,
+            downloaded,
+            uploaded,
+            down_rate,
+            up_rate,
+            peers: self.peers.len() as u32,
+            seeds: self
+                .peers
+                .values()
+                .filter(|p| p.bitfield.as_ref().is_some_and(|b| b.is_full()))
+                .count() as u32,
+            known_peers: self.known.len() as u32,
+            eta: (down_rate > 0 && left > 0).then(|| Duration::from_secs(left / down_rate)),
+            ratio: if size_for_ratio > 0 {
+                uploaded as f64 / size_for_ratio as f64
+            } else {
+                0.0
+            },
+            sequential: self.sequential,
+            save_dir: self.save_dir.clone(),
+            private: self.private(),
+            added_at: self.added_at,
+            completed_at: self.completed_at,
+            seeding_secs: self.seeding_secs,
+            user_paused: self.user_paused,
+            queued: self.queued,
+            down_limit: self.limiter_down.rate(),
+            up_limit: self.limiter_up.rate(),
+            num_files: self.meta.as_ref().map(|m| m.files.len()).unwrap_or(0),
+        }
+    }
+
+    fn publish(&self) {
+        let _ = self.snap_tx.send(self.snapshot());
+    }
+
+    fn detail(&self) -> TorrentDetail {
+        let snapshot = self.snapshot();
+        let mut files = Vec::new();
+        if let (Some(m), Some(pm)) = (&self.meta, &self.pm) {
+            for (fi, f) in m.files.iter().enumerate() {
+                if f.padding {
+                    continue;
+                }
+                let done = match m.pieces_for_file(fi) {
+                    Some((a, b)) => (a..=b)
+                        .filter(|&i| pm.have().get(i))
+                        .map(|i| {
+                            let ps = i as u64 * m.piece_length;
+                            let pe = ps + m.piece_size(i);
+                            pe.min(f.offset + f.length) - ps.max(f.offset)
+                        })
+                        .sum(),
+                    None => 0,
+                };
+                files.push(FileDetail {
+                    path: f.path.clone(),
+                    size: f.length,
+                    done,
+                    priority: self
+                        .file_prio
+                        .get(fi)
+                        .copied()
+                        .unwrap_or(FilePriority::Normal),
+                });
+            }
+        }
+        let num = self.meta.as_ref().map(|m| m.num_pieces()).unwrap_or(0);
+        let peers = self
+            .peers
+            .values()
+            .map(|p| {
+                let s = &p.stats;
+                let mut flags = String::new();
+                if !p.peer_choking && p.am_interested {
+                    flags.push('D');
+                }
+                if !p.am_choking && p.peer_interested {
+                    flags.push('U');
+                }
+                if p.peer_choking {
+                    flags.push('c');
+                }
+                if p.am_choking {
+                    flags.push('C');
+                }
+                if p.peer_interested {
+                    flags.push('i');
+                }
+                if p.am_interested {
+                    flags.push('I');
+                }
+                PeerDetail {
+                    addr: p.addr.b32(),
+                    source: p.source,
+                    outgoing: p.outgoing,
+                    progress: p
+                        .bitfield
+                        .as_ref()
+                        .map(|b| b.count() as f64 / num.max(1) as f64)
+                        .unwrap_or(0.0),
+                    down_rate: s.down.rate(),
+                    up_rate: s.up.rate(),
+                    downloaded: s.down.total(),
+                    uploaded: s.up.total(),
+                    rtt_ms: s.rtt_ms.load(Ordering::Relaxed),
+                    queue: s.queue_depth.load(Ordering::Relaxed),
+                    outstanding: p.outstanding.len() as u32,
+                    flags,
+                }
+            })
+            .collect();
+        let now = Instant::now();
+        let trackers = self
+            .trackers
+            .iter()
+            .map(|t| TrackerDetail {
+                url: t.url.clone(),
+                status: t.status.clone(),
+                seeders: t.seeders,
+                leechers: t.leechers,
+                last_peers: t.last_peers,
+                next_announce: (!t.announcing).then(|| t.next.saturating_duration_since(now)),
+            })
+            .collect();
+        TorrentDetail {
+            snapshot,
+            files,
+            peers,
+            trackers,
+            piece_length: self.meta.as_ref().map(|m| m.piece_length).unwrap_or(0),
+            num_pieces: num,
+            have: self
+                .pm
+                .as_ref()
+                .map(|p| p.have().as_bytes().to_vec())
+                .unwrap_or_default(),
+            partial: self
+                .pm
+                .as_ref()
+                .map(|p| p.partial_progress())
+                .unwrap_or_default(),
+            availability: self
+                .pm
+                .as_ref()
+                .map(|p| (0..p.num_pieces()).map(|i| p.availability(i)).collect())
+                .unwrap_or_default(),
+            comment: self.meta.as_ref().and_then(|m| m.comment.clone()),
+            magnet: crate::magnet::Magnet {
+                info_hash: self.id,
+                name: Some(self.name.clone()),
+                trackers: self.trackers.iter().map(|t| t.url.clone()).collect(),
+                peers: Vec::new(),
+            }
+            .to_uri(),
+            hash_fails: self.hash_fails,
+            wasted: self.wasted,
+        }
+    }
+
+    fn resume_data(&self) -> ResumeData {
+        ResumeData {
+            info_hash: self.id,
+            name: self.name.clone(),
+            torrent: self.meta.as_ref().map(|m| m.to_torrent_bytes()),
+            magnet: if self.meta.is_none() {
+                self.magnet.clone()
+            } else {
+                None
+            },
+            save_dir: self.save_dir.clone(),
+            have: if self.checking.is_none() {
+                self.pm.as_ref().map(|p| p.have().as_bytes().to_vec())
+            } else {
+                None
+            },
+            file_priorities: self.file_prio.iter().map(|p| p.to_u8()).collect(),
+            sequential: self.sequential,
+            paused: self.user_paused,
+            uploaded: self.prev_uploaded + self.up.total(),
+            downloaded: self.prev_downloaded + self.down.total(),
+            added_at: self.added_at,
+            completed_at: self.completed_at,
+            seeding_secs: self.seeding_secs,
+            down_limit: self.limiter_down.rate(),
+            up_limit: self.limiter_up.rate(),
+            trackers: self.trackers.iter().map(|t| t.url.clone()).collect(),
+        }
+    }
+}

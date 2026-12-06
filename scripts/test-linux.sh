@@ -9,6 +9,7 @@ ENVS=""
 if [ -n "${I2PD_CONTAINER:-}" ]; then
   NET="--network container:${I2PD_CONTAINER}"
   ENVS="-e TORRENTE_LIVE_SAM=127.0.0.1:7656 -e TORRENTE_LIVE_DATAGRAMS=1"
+  [ -n "${TORRENTE_LIVE_TRACKERS:-}" ] && ENVS="$ENVS -e TORRENTE_LIVE_TRACKERS=1"
 fi
 [ $# -eq 0 ] && set -- test --workspace
 # shellcheck disable=SC2086

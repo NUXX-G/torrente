@@ -1,0 +1,61 @@
+[package]
+name = "torrente-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+torrente-bt = { path = "../crates/torrente-bt" }
+torrente-sam = { path = "../crates/torrente-sam" }
+torrente-http = { path = "../crates/torrente-http" }
+tokio = { version = "1", features = ["rt", "io-util", "time"] }
+bytes = "1"
+
+# Not part of the main workspace (needs nightly).
+[workspace]
+
+[[bin]]
+name = "bencode"
+path = "fuzz_targets/bencode.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "metainfo"
+path = "fuzz_targets/metainfo.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "wire"
+path = "fuzz_targets/wire.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "tracker_response"
+path = "fuzz_targets/tracker_response.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "extensions"
+path = "fuzz_targets/extensions.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "sam_reply"
+path = "fuzz_targets/sam_reply.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "http_request"
+path = "fuzz_targets/http_request.rs"
+test = false
+doc = false

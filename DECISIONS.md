@@ -5,7 +5,7 @@ each section.
 
 ## General
 
-- **Rust 2021, MSRV 1.80, Cargo workspace.** One crate per responsibility as listed in SPEC §3.
+- **Rust 2021, MSRV 1.85, Cargo workspace.** One crate per responsibility as listed in SPEC §3.
   An extra small crate, `torrente-http`, holds a minimal HTTP/1.1 client and server shared by
   trackers (over I2P), RSS/search (over I2P), antimalware APIs (over Tor) and the remote control
   (over I2P). Discarded: `reqwest`/`hyper` clients, because they are built around DNS resolution
@@ -72,3 +72,42 @@ each section.
   `http://tracker2.postman.i2p/announce.php`, `http://opentracker.dg2.i2p/a` and
   `udp://opentracker.dg2.i2p:6969/`. Liveness over I2P is re-checked in phase 2 with the real
   router (results appended below).
+
+### Tracker liveness check (2026-12-06, real i2pd 3.0.0, from this machine)
+
+| URL | Result |
+|-----|--------|
+| `http://tracker2.postman.i2p/announce` (URL in SPEC) | **HTTP 404** — wrong path |
+| `http://tracker2.postman.i2p/announce.php` | Alive. Answers "Torrent not registered with this tracker": Postman only tracks torrents uploaded to its site (moderated). Kept as default because most I2P content is there. |
+| `http://opentracker.dg2.i2p/a` | Alive, open tracker (interval 1620 s). |
+| `udp://opentracker.dg2.i2p:6969/` | i2pd 3.0.0 accepts DATAGRAM2/DATAGRAM3/RAW subsessions, but the announce timed out (3 tries, 105 s). Not yet known whether the tracker, the router or subsession routing (three subsessions on one port) is at fault; investigated in phase 5. Until then the HTTP announce to the same host is used as well. |
+
+## BitTorrent engine (`torrente-bt`)
+
+- **Own engine** instead of `librqbit`/`cratetorrent`/libtorrent bindings: they are built on
+  TCP/UDP sockets and DNS, cannot be forced through an arbitrary stream transport, and would
+  leak by design (DHT over UDP, uTP, LSD, UPnP). Our engine only knows `Transport`.
+- **Actor per torrent** (one task owns the piece manager, peers, trackers); one task per peer
+  with separate reader, writer and upload worker. No locks are held across awaits.
+- **Write cache = pieces assembled in memory** and written once after the SHA-1 check, on the
+  blocking pool. Byte budget `write_cache_mib` (default 16 MiB, at least 2 pieces).
+- **Adaptive pipeline**: queue depth = 1.5 × (rate × RTT / 16 KiB) + 8, clamped to the peer's
+  `reqq`; request timeout = max(60 s, 6 × RTT). I2P RTTs are seconds, so fixed small queues
+  (clearnet defaults of 5–16) would cap each peer at a few KB/s.
+- **Rarest first** with random tie-break, priorities (skip/normal/high), sequential mode,
+  **endgame** with at most 2 duplicate requests per block and cancels on arrival.
+- **Choker**: 3 best peers (by rate to us while downloading, from us while seeding) + 1
+  optimistic unchoke rotated every 30 s. Worst peer replaced when at the connection limit.
+- **Peer ID**: 20 random alphanumeric characters, regenerated on every start (no client
+  prefix such as `-XX1234-`). Extension handshake carries no `v`, `p` or `yourip`.
+- **Skipped files**: pieces shared with wanted files are still written (the skipped file
+  appears partially). A separate part-file was discarded as unnecessary complexity for now.
+- **Peers from trackers that are not 32-byte hashes or base64 destinations are dropped**
+  (IPv4 compact lists, `ip` fields with addresses). Internet announce URLs are filtered out
+  before any connection is attempted; tested with the user's sample torrents, whose 17
+  internet trackers are all ignored.
+- **Magnets / torrents without I2P trackers** get the default I2P trackers (configurable),
+  except private torrents.
+- **Fuzzing**: `cargo-fuzz` targets for bencode, metainfo, wire messages, tracker responses
+  (HTTP and UDP), extension messages/magnets, SAM replies/destinations and HTTP requests.
+  Plus `proptest` round-trip/no-panic properties in the normal test suite.

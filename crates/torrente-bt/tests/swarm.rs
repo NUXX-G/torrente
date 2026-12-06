@@ -1,0 +1,382 @@
+//! End-to-end tests of the engine on an in-memory I2P-like network.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use sha1::{Digest, Sha1};
+use tokio::io::BufReader;
+use torrente_bt::bencode::Value;
+use torrente_bt::transport::memory::{MemoryNetwork, MemoryTransport};
+use torrente_bt::transport::Transport;
+use torrente_bt::{
+    AddOptions, Engine, EngineEvent, EngineSettings, FilePriority, Metainfo, PeerSource, Source,
+    TorrentState,
+};
+
+fn make_torrent(files: &[(&str, Vec<u8>)], piece_len: usize, tracker: Option<&str>) -> Vec<u8> {
+    let all: Vec<u8> = files.iter().flat_map(|(_, d)| d.clone()).collect();
+    let pieces: Vec<u8> = all
+        .chunks(piece_len)
+        .flat_map(|c| Sha1::digest(c).to_vec())
+        .collect();
+    let info = Value::dict([
+        ("name", Value::bytes("set")),
+        ("piece length", Value::Int(piece_len as i64)),
+        ("pieces", Value::Bytes(pieces)),
+        (
+            "files",
+            Value::List(
+                files
+                    .iter()
+                    .map(|(n, d)| {
+                        Value::dict([
+                            ("length", Value::Int(d.len() as i64)),
+                            ("path", Value::List(vec![Value::bytes(*n)])),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+    ]);
+    let mut root = vec![("info", info)];
+    if let Some(t) = tracker {
+        root.push(("announce", Value::bytes(t)));
+    }
+    Value::dict(root).encode()
+}
+
+fn data(len: usize, seed: u8) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+        .collect()
+}
+
+fn write_files(dir: &Path, files: &[(&str, Vec<u8>)]) {
+    std::fs::create_dir_all(dir.join("set")).unwrap();
+    for (n, d) in files {
+        std::fs::write(dir.join("set").join(n), d).unwrap();
+    }
+}
+
+async fn wait_for(
+    engine: &Engine,
+    pred: impl Fn(&torrente_bt::TorrentSnapshot) -> bool,
+    secs: u64,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+    loop {
+        if engine.list().iter().any(&pred) {
+            return;
+        }
+        if tokio::time::Instant::now() > deadline {
+            panic!(
+                "timeout; state: {:?}",
+                engine
+                    .list()
+                    .iter()
+                    .map(|s| (&s.state, s.progress, s.peers))
+                    .collect::<Vec<_>>()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn settings() -> EngineSettings {
+    EngineSettings {
+        preallocate: true,
+        ..EngineSettings::default()
+    }
+}
+
+/// A minimal HTTP tracker living on the memory network.
+fn spawn_tracker(node: Arc<MemoryTransport>, peers: Vec<[u8; 32]>) {
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = node.accept().await else {
+                break;
+            };
+            let peers = peers.clone();
+            tokio::spawn(async move {
+                let mut r = BufReader::new(stream);
+                let req = torrente_http::read_request(&mut r, torrente_http::Limits::default())
+                    .await
+                    .unwrap();
+                assert!(req.path.contains("compact=1"));
+                assert!(req.path.contains("&ip="));
+                assert!(req.path.contains("port=6881"));
+                let body = Value::dict([
+                    ("interval", Value::Int(1800)),
+                    ("peers", Value::Bytes(peers.concat())),
+                ])
+                .encode();
+                torrente_http::write_response(r.get_mut(), 200, &[], &body)
+                    .await
+                    .unwrap();
+            });
+        }
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn download_from_seeder_via_tracker() {
+    let net = MemoryNetwork::new();
+    let seed_t = net.node(1);
+    let leech_t = net.node(2);
+    let tracker = net.node(3);
+    net.register_host("tracker.test.i2p", &tracker);
+    spawn_tracker(tracker.clone(), vec![seed_t.local().hash()]);
+
+    let files = vec![("a.bin", data(300_000, 1)), ("b.bin", data(123_457, 2))];
+    let torrent = make_torrent(&files, 32 * 1024, Some("http://tracker.test.i2p/announce"));
+    let meta = Arc::new(Metainfo::from_bytes(&torrent).unwrap());
+
+    let seed_dir = tempfile::tempdir().unwrap();
+    write_files(seed_dir.path(), &files);
+    let seeder = Engine::new(seed_t.clone(), settings());
+    seeder
+        .add(
+            Source::Metainfo(meta.clone()),
+            AddOptions::new(seed_dir.path().into()),
+        )
+        .unwrap();
+    wait_for(&seeder, |s| s.state == TorrentState::Seeding, 20).await;
+
+    let leech_dir = tempfile::tempdir().unwrap();
+    let leecher = Engine::new(leech_t.clone(), settings());
+    let mut events = leecher.subscribe();
+    leecher
+        .add(
+            Source::Metainfo(meta.clone()),
+            AddOptions::new(leech_dir.path().into()),
+        )
+        .unwrap();
+    wait_for(&leecher, |s| s.state == TorrentState::Seeding, 60).await;
+
+    for (n, d) in &files {
+        assert_eq!(
+            &std::fs::read(leech_dir.path().join("set").join(n)).unwrap(),
+            d
+        );
+    }
+    let mut completed_files = 0;
+    let mut completed = false;
+    while let Ok(ev) = events.try_recv() {
+        match ev {
+            EngineEvent::FileCompleted { .. } => completed_files += 1,
+            EngineEvent::TorrentCompleted { .. } => completed = true,
+            _ => {}
+        }
+    }
+    assert_eq!(completed_files, 2);
+    assert!(completed);
+    let d = leecher.detail(meta.info_hash).await.unwrap();
+    assert!(
+        d.trackers[0].status.starts_with("ok"),
+        "{:?}",
+        d.trackers[0].status
+    );
+    // The seeder uploaded what the leecher downloaded.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let up = seeder.list()[0].uploaded;
+    assert!(up >= meta.total_length, "uploaded {up}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn skipped_files_and_sequential() {
+    let net = MemoryNetwork::new();
+    let seed_t = net.node(10);
+    let leech_t = net.node(11);
+    let files = vec![
+        ("one.bin", data(200_000, 3)),
+        ("two.bin", data(200_000, 4)),
+        ("three.bin", data(200_000, 5)),
+    ];
+    let meta = Arc::new(Metainfo::from_bytes(&make_torrent(&files, 64 * 1024, None)).unwrap());
+    let seed_dir = tempfile::tempdir().unwrap();
+    write_files(seed_dir.path(), &files);
+    let seeder = Engine::new(seed_t.clone(), settings());
+    seeder
+        .add(
+            Source::Metainfo(meta.clone()),
+            AddOptions::new(seed_dir.path().into()),
+        )
+        .unwrap();
+    wait_for(&seeder, |s| s.state == TorrentState::Seeding, 20).await;
+
+    let leech_dir = tempfile::tempdir().unwrap();
+    let leecher = Engine::new(leech_t.clone(), settings());
+    let mut opts = AddOptions::new(leech_dir.path().into());
+    opts.sequential = true;
+    opts.file_priorities = Some(vec![
+        FilePriority::Normal,
+        FilePriority::Skip,
+        FilePriority::High,
+    ]);
+    let id = leecher.add(Source::Metainfo(meta.clone()), opts).unwrap();
+    leecher
+        .add_peers(id, vec![seed_t.local()], PeerSource::Manual)
+        .await
+        .unwrap();
+    wait_for(&leecher, |s| s.state == TorrentState::Completed, 60).await;
+    assert_eq!(
+        std::fs::read(leech_dir.path().join("set/one.bin")).unwrap(),
+        files[0].1
+    );
+    assert_eq!(
+        std::fs::read(leech_dir.path().join("set/three.bin")).unwrap(),
+        files[2].1
+    );
+    let detail = leecher.detail(id).await.unwrap();
+    assert!(
+        detail.files[1].done < detail.files[1].size,
+        "skipped file not downloaded"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kill_switch_stops_and_resumes() {
+    let net = MemoryNetwork::new();
+    let seed_t = net.node(20);
+    let leech_t = net.node(21);
+    let files = vec![("big.bin", data(2_000_000, 7))];
+    let meta = Arc::new(Metainfo::from_bytes(&make_torrent(&files, 64 * 1024, None)).unwrap());
+    let seed_dir = tempfile::tempdir().unwrap();
+    write_files(seed_dir.path(), &files);
+    let seeder = Engine::new(seed_t.clone(), settings());
+    seeder
+        .add(
+            Source::Metainfo(meta.clone()),
+            AddOptions::new(seed_dir.path().into()),
+        )
+        .unwrap();
+    // Throttle the seeder so the download is still running when the switch trips.
+    seeder.set_global_limits(0, 300_000);
+    wait_for(&seeder, |s| s.state == TorrentState::Seeding, 20).await;
+
+    let leech_dir = tempfile::tempdir().unwrap();
+    let leecher = Engine::new(leech_t.clone(), settings());
+    let id = leecher
+        .add(
+            Source::Metainfo(meta.clone()),
+            AddOptions::new(leech_dir.path().into()),
+        )
+        .unwrap();
+    leecher
+        .add_peers(id, vec![seed_t.local()], PeerSource::Manual)
+        .await
+        .unwrap();
+    wait_for(&leecher, |s| s.progress > 0.1 && s.peers > 0, 30).await;
+
+    // Router down: everything stops, no peers, state Blocked.
+    leech_t.set_online(false);
+    wait_for(
+        &leecher,
+        |s| s.state == TorrentState::Blocked && s.peers == 0,
+        10,
+    )
+    .await;
+    let frozen = leecher.list()[0].have_bytes;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let after = leecher.list()[0].clone();
+    assert_eq!(after.peers, 0);
+    assert!(
+        after.have_bytes <= frozen + 128 * 1024,
+        "no traffic while blocked"
+    );
+
+    // Back online: the download resumes and finishes.
+    leech_t.set_online(true);
+    leecher
+        .add_peers(id, vec![seed_t.local()], PeerSource::Manual)
+        .await
+        .unwrap();
+    wait_for(&leecher, |s| s.state == TorrentState::Seeding, 90).await;
+    assert_eq!(
+        std::fs::read(leech_dir.path().join("set/big.bin")).unwrap(),
+        files[0].1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn magnet_fetches_metadata_from_peers() {
+    let net = MemoryNetwork::new();
+    let seed_t = net.node(30);
+    let leech_t = net.node(31);
+    let files = vec![("m.bin", data(150_000, 9))];
+    let meta = Arc::new(Metainfo::from_bytes(&make_torrent(&files, 16 * 1024, None)).unwrap());
+    let seed_dir = tempfile::tempdir().unwrap();
+    write_files(seed_dir.path(), &files);
+    let seeder = Engine::new(seed_t.clone(), settings());
+    seeder
+        .add(
+            Source::Metainfo(meta.clone()),
+            AddOptions::new(seed_dir.path().into()),
+        )
+        .unwrap();
+    wait_for(&seeder, |s| s.state == TorrentState::Seeding, 20).await;
+
+    let leech_dir = tempfile::tempdir().unwrap();
+    let leecher = Engine::new(leech_t.clone(), settings());
+    let magnet = torrente_bt::Magnet {
+        info_hash: meta.info_hash,
+        name: None,
+        trackers: vec!["udp://tracker.openbittorrent.com:80".into()],
+        peers: vec![seed_t.destination().to_b64()],
+    };
+    let mut events = leecher.subscribe();
+    let id = leecher
+        .add(
+            Source::Magnet(magnet),
+            AddOptions::new(leech_dir.path().into()),
+        )
+        .unwrap();
+    wait_for(&leecher, |s| s.state == TorrentState::Seeding, 60).await;
+    assert_eq!(
+        std::fs::read(leech_dir.path().join("set/m.bin")).unwrap(),
+        files[0].1
+    );
+    let mut got_meta = false;
+    while let Ok(ev) = events.try_recv() {
+        if let EngineEvent::MetadataReceived { torrent, .. } = ev {
+            assert_eq!(Metainfo::from_bytes(&torrent).unwrap().info_hash, id);
+            got_meta = true;
+        }
+    }
+    assert!(got_meta);
+    // The internet tracker in the magnet was ignored.
+    let d = leecher.detail(id).await.unwrap();
+    assert!(d.trackers.iter().all(|t| t.url.contains(".i2p")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pause_remove_and_duplicates() {
+    let net = MemoryNetwork::new();
+    let t = net.node(40);
+    let files = vec![("p.bin", data(10_000, 1))];
+    let meta = Arc::new(Metainfo::from_bytes(&make_torrent(&files, 16 * 1024, None)).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    write_files(dir.path(), &files);
+    let e = Engine::new(t, settings());
+    let id = e
+        .add(
+            Source::Metainfo(meta.clone()),
+            AddOptions::new(dir.path().into()),
+        )
+        .unwrap();
+    assert!(e
+        .add(
+            Source::Metainfo(meta.clone()),
+            AddOptions::new(dir.path().into())
+        )
+        .is_err());
+    wait_for(&e, |s| s.state == TorrentState::Seeding, 20).await;
+    e.pause(id).await.unwrap();
+    wait_for(&e, |s| s.state == TorrentState::Paused, 5).await;
+    e.resume(id).await.unwrap();
+    wait_for(&e, |s| s.state == TorrentState::Seeding, 5).await;
+    e.remove(id, true).await.unwrap();
+    assert!(e.list().is_empty());
+    assert!(!dir.path().join("set/p.bin").exists(), "data deleted");
+}

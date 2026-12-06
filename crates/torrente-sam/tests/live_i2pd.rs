@@ -131,7 +131,9 @@ async fn primary_session_datagrams() {
         .expect("dgram B");
     let target = b.destination().to_b64();
     let recv = tokio::spawn(async move { db.recv().await });
-    for _ in 0..12 {
+    // Datagrams are unreliable and the receiver's lease set may take a while to propagate:
+    // keep sending for up to 3 minutes.
+    for _ in 0..36 {
         da.send_to(&target, 6881, b"d1:y1:qe").await.unwrap();
         tokio::time::sleep(Duration::from_secs(5)).await;
         if recv.is_finished() {

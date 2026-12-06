@@ -159,7 +159,9 @@ pub struct PieceManager {
 
 impl PieceManager {
     pub fn new(num_pieces: u32, piece_len: u64, total_len: u64, cache_bytes: usize) -> Self {
-        let max_partials = (cache_bytes as u64 / piece_len.max(1)).clamp(4, 512) as usize;
+        // Byte budget for pieces being assembled; at least two pieces so a download can
+        // always progress, even when one piece is larger than the budget.
+        let max_partials = (cache_bytes as u64 / piece_len.max(1)).clamp(2, 512) as usize;
         PieceManager {
             num_pieces,
             piece_len,
@@ -318,11 +320,7 @@ impl PieceManager {
             }
         }
         // 2. Start new pieces.
-        let hard_cap = self.max_partials * 2;
-        while out.len() < max && self.partial.len() < hard_cap {
-            if self.partial.len() >= self.max_partials && !out.is_empty() {
-                break;
-            }
+        while out.len() < max && self.partial.len() + self.verifying.len() < self.max_partials {
             let Some(i) = self.choose_new(peer, sequential) else {
                 break;
             };
