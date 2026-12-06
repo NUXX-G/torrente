@@ -1,2 +1,209 @@
+//! `torrente`: private BitTorrent client that runs exclusively over I2P.
 #![forbid(unsafe_code)]
-fn main() {}
+
+mod cli;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use torrente_core::api::Api;
+use torrente_core::ipc::{self, IpcClient};
+use torrente_core::service::{self, Service, ServiceOptions};
+use torrente_core::{Config, Paths};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "torrente",
+    version,
+    about = "BitTorrent over I2P only. Opens the interface when run without a command."
+)]
+pub struct Cli {
+    /// Use a running I2P router's SAM bridge (host:port) instead of the bundled i2pd.
+    #[arg(long, global = true, value_name = "HOST:PORT")]
+    sam: Option<SocketAddr>,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Command {
+    /// Run without interface (keeps the router and downloads going).
+    Daemon,
+    /// Add magnet links or .torrent files.
+    Add {
+        #[arg(required = true)]
+        sources: Vec<String>,
+        /// Folder for the downloaded data.
+        #[arg(long, short)]
+        dir: Option<std::path::PathBuf>,
+        /// Add paused.
+        #[arg(long)]
+        paused: bool,
+        /// Download pieces in order (to play while downloading).
+        #[arg(long)]
+        sequential: bool,
+    },
+    /// List torrents.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Pause torrents (id, id prefix, part of the name, or "all").
+    Pause { targets: Vec<String> },
+    /// Resume torrents (id, id prefix, part of the name, or "all").
+    Resume { targets: Vec<String> },
+    /// Remove a torrent from the list.
+    Remove {
+        target: String,
+        /// Also delete the downloaded files.
+        #[arg(long)]
+        delete_data: bool,
+    },
+    /// Router, kill switch and transfer status.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop the running instance (daemon or interface).
+    Stop,
+    /// Diagnose the installation and the I2P connection.
+    Doctor,
+    /// Check for a new version (manual; never automatic).
+    Update,
+}
+
+fn load() -> Result<(Paths, Config)> {
+    let paths = Paths::discover().context("cannot determine the user directories")?;
+    let cfg = Config::load_or_create(&paths.config_file())
+        .with_context(|| format!("configuration {}", paths.config_file().display()))?;
+    Ok((paths, cfg))
+}
+
+/// File logging only when enabled in the configuration (off by default).
+fn init_logs(paths: &Paths, cfg: &Config) {
+    if !cfg.privacy.logs {
+        return;
+    }
+    let level = if cfg.privacy.debug_logs {
+        "debug"
+    } else {
+        "info"
+    };
+    let path = paths.log_file();
+    if let Some(dir) = path.parent() {
+        let _ = torrente_core::fsutil::create_private_dir(dir);
+    }
+    if let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new(format!("torrente={level},torrente_core={level},torrente_bt={level},torrente_sam={level},torrente_i2pd={level}")))
+            .with_ansi(false)
+            .with_writer(Arc::new(file))
+            .try_init();
+    }
+}
+
+fn service_options(cli: &Cli) -> ServiceOptions {
+    ServiceOptions {
+        sam_override: cli.sam.map(|a| torrente_sam::SamConfig {
+            host: a.ip(),
+            tcp_port: a.port(),
+            udp_port: a.port().wrapping_sub(1),
+            ..torrente_sam::SamConfig::default()
+        }),
+        ..ServiceOptions::default()
+    }
+}
+
+async fn start_service(
+    cli: &Cli,
+    paths: &Paths,
+    cfg: &Config,
+) -> Result<(Arc<Service>, ipc::IpcServer)> {
+    ipc::ensure_single_instance(paths).await?;
+    let svc = Service::start(paths.clone(), cfg.clone(), service_options(cli)).await?;
+    let server = ipc::serve(svc.clone(), paths).await?;
+    Ok((svc, server))
+}
+
+async fn wait_for_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+async fn run(cli: Cli) -> Result<()> {
+    match &cli.command {
+        None => {
+            let (paths, cfg) = load()?;
+            init_logs(&paths, &cfg);
+            // Attach to a running daemon, or run the service inside this process.
+            if let Ok(client) = IpcClient::connect(&paths) {
+                if client.status().await.is_ok() {
+                    let opts = torrente_tui::TuiOptions::from_config(&cfg, false);
+                    torrente_tui::run(Arc::new(client), opts).await?;
+                    return Ok(());
+                }
+            }
+            let (svc, server) = start_service(&cli, &paths, &cfg).await?;
+            let opts = torrente_tui::TuiOptions::from_config(&cfg, true);
+            let res = torrente_tui::run(svc.clone(), opts).await;
+            eprintln!("Stopping Torrente…");
+            svc.shutdown().await.ok();
+            drop(server);
+            res?;
+        }
+        Some(Command::Daemon) => {
+            let (paths, cfg) = load()?;
+            init_logs(&paths, &cfg);
+            let (svc, server) = start_service(&cli, &paths, &cfg).await?;
+            eprintln!("Torrente is running in the background. Stop it with Ctrl+C.");
+            tokio::select! {
+                _ = wait_for_signal() => {}
+                _ = service::stopped(&svc) => {}
+            }
+            eprintln!("Stopping Torrente…");
+            svc.shutdown().await.ok();
+            drop(server);
+        }
+        Some(Command::Doctor) => {
+            let (paths, cfg) = load()?;
+            cli::doctor(&paths, &cfg, cli.sam).await;
+        }
+        Some(Command::Update) => cli::update(),
+        Some(cmd) => {
+            let (paths, _) = load()?;
+            let client = IpcClient::connect(&paths).map_err(|_| cli::not_running())?;
+            client.status().await.map_err(|_| cli::not_running())?;
+            cli::command(&client, cmd).await?;
+        }
+    }
+    Ok(())
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    if let Err(e) = rt.block_on(run(cli)) {
+        eprintln!("torrente: {e:#}");
+        std::process::exit(1);
+    }
+    // Do not wait for lingering background tasks (router already stopped).
+    rt.shutdown_timeout(std::time::Duration::from_secs(2));
+}

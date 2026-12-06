@@ -1,0 +1,215 @@
+//! The interface renders at any size and in both languages without panicking.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use torrente_core::api::*;
+use torrente_core::config::{Config, Language};
+use torrente_tui::app::{Modal, Screen, Tab};
+use torrente_tui::{new_app, snapshot, TuiOptions};
+
+struct Fake;
+
+fn info() -> TorrentInfo {
+    TorrentInfo {
+        id: "ab".repeat(20),
+        name: "Sample open-source distribution image with a rather long name".into(),
+        state: State::Downloading,
+        state_detail: None,
+        size: 3 << 30,
+        total_size: 3 << 30,
+        have: 1 << 30,
+        progress: 0.33,
+        downloaded: 1 << 30,
+        uploaded: 200 << 20,
+        down_rate: 350_000,
+        up_rate: 40_000,
+        peers: 7,
+        seeds: 3,
+        known_peers: 25,
+        eta_secs: Some(5400),
+        ratio: 0.19,
+        sequential: false,
+        save_dir: "/downloads".into(),
+        private: false,
+        added_at: 1_765_000_000,
+        completed_at: None,
+        down_limit: 0,
+        up_limit: 0,
+        files: 2,
+        verdict: None,
+    }
+}
+
+#[async_trait]
+impl Api for Fake {
+    async fn status(&self) -> ApiResult<Status> {
+        Ok(Status {
+            version: "0.1.0".into(),
+            router: RouterState::Down,
+            router_mode: "bundled".into(),
+            router_error: Some("Cannot connect to the I2P SAM bridge.\n- line two".into()),
+            kill_switch_engaged: true,
+            tunnel_profile: "max".into(),
+            hops: (3, 3),
+            identity: "ephemeral".into(),
+            address: None,
+            down_rate: 350_000,
+            up_rate: 40_000,
+            down_limit: 0,
+            up_limit: 100_000,
+            torrents: 1,
+            active: 1,
+            tor: Some("off".into()),
+            session_uptime_secs: None,
+        })
+    }
+    async fn list(&self) -> ApiResult<Vec<TorrentInfo>> {
+        Ok(vec![
+            info(),
+            TorrentInfo {
+                state: State::Seeding,
+                progress: 1.0,
+                ..info()
+            },
+        ])
+    }
+    async fn detail(&self, _: &str) -> ApiResult<Detail> {
+        Ok(Detail {
+            info: info(),
+            files: vec![
+                FileInfo {
+                    path: "dir/a.iso".into(),
+                    size: 2 << 30,
+                    done: 1 << 30,
+                    priority: Priority::High,
+                },
+                FileInfo {
+                    path: "dir/readme.txt".into(),
+                    size: 1000,
+                    done: 0,
+                    priority: Priority::Skip,
+                },
+            ],
+            peers: vec![PeerInfo {
+                addr: "abcdefghijklmnop".into(),
+                source: "tracker".into(),
+                outgoing: true,
+                progress: 0.5,
+                down_rate: 100_000,
+                up_rate: 0,
+                downloaded: 1,
+                uploaded: 0,
+                rtt_ms: 2300,
+                queue: 40,
+                flags: "DcI".into(),
+            }],
+            trackers: vec![TrackerInfo {
+                url: "http://opentracker.dg2.i2p/a".into(),
+                status: "ok".into(),
+                seeders: Some(3),
+                leechers: Some(9),
+                peers: 12,
+                next_announce_secs: Some(1500),
+            }],
+            piece_length: 1 << 20,
+            num_pieces: 3072,
+            have: vec![0b1010_1111; 384],
+            availability: vec![1; 3072],
+            comment: Some("comment".into()),
+            magnet: "magnet:?xt=urn:btih:abab".into(),
+            hash_fails: 1,
+            wasted: 16384,
+        })
+    }
+    async fn add(&self, _: AddRequest) -> ApiResult<String> {
+        Ok("id".into())
+    }
+    async fn pause(&self, _: &str) -> ApiResult<()> {
+        Ok(())
+    }
+    async fn resume(&self, _: &str) -> ApiResult<()> {
+        Ok(())
+    }
+    async fn remove(&self, _: &str, _: bool) -> ApiResult<()> {
+        Ok(())
+    }
+    async fn recheck(&self, _: &str) -> ApiResult<()> {
+        Ok(())
+    }
+    async fn announce(&self, _: &str) -> ApiResult<()> {
+        Ok(())
+    }
+    async fn set_file_priority(&self, _: &str, _: usize, _: Priority) -> ApiResult<()> {
+        Ok(())
+    }
+    async fn set_sequential(&self, _: &str, _: bool) -> ApiResult<()> {
+        Ok(())
+    }
+    async fn set_global_limits(&self, _: u64, _: u64) -> ApiResult<()> {
+        Ok(())
+    }
+    async fn set_torrent_limits(&self, _: &str, _: u64, _: u64) -> ApiResult<()> {
+        Ok(())
+    }
+    async fn move_in_queue(&self, _: &str, _: bool) -> ApiResult<()> {
+        Ok(())
+    }
+    async fn shutdown(&self) -> ApiResult<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn renders_everything_at_many_sizes() {
+    for lang in [Language::En, Language::Es] {
+        for ascii in [false, true] {
+            let mut opts = TuiOptions::from_config(&Config::default(), true);
+            opts.language = lang;
+            opts.ascii = ascii;
+            opts.vim = true;
+            let mut app = new_app(Arc::new(Fake), &opts);
+            app.refresh().await;
+            for screen in Screen::ALL {
+                app.screen = screen;
+                for tab in Tab::ALL {
+                    app.tab = tab;
+                    for modal in [
+                        Modal::None,
+                        Modal::Help,
+                        Modal::Quit,
+                        Modal::Add {
+                            input: "magnet:?xt=".into(),
+                            error: Some("bad".into()),
+                        },
+                        Modal::Remove {
+                            id: "x".into(),
+                            name: "y".into(),
+                        },
+                    ] {
+                        app.modal = modal;
+                        for (w, h) in [(1, 1), (10, 4), (40, 12), (80, 24), (120, 34), (250, 70)] {
+                            let buf = snapshot::render(&mut app, w, h);
+                            assert_eq!(buf.area.width, w);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn shows_kill_switch_help_and_rows() {
+    let mut opts = TuiOptions::from_config(&Config::default(), true);
+    opts.language = Language::En;
+    let mut app = new_app(Arc::new(Fake), &opts);
+    app.refresh().await;
+    let text = snapshot::to_text(&snapshot::render(&mut app, 140, 40));
+    assert!(text.contains("BLOCKING"), "{text}");
+    assert!(text.contains("Cannot connect to the I2P SAM bridge"));
+    assert!(text.contains("Sample open-source"));
+    assert!(text.contains("Max anonymity (3 hops)"));
+    let svg = snapshot::to_svg(&snapshot::render(&mut app, 100, 30), "t");
+    assert!(svg.starts_with("<svg") && svg.trim_end().ends_with("</svg>"));
+}

@@ -60,7 +60,8 @@ chacha20poly1305 = "0.10"
 zeroize = { version = "1", features = ["derive"] }
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 ratatui = "0.29"
-crossterm = "0.28"
+crossterm = { version = "0.28", features = ["event-stream"] }
+sys-locale = "0.3"
 clap = { version = "4", features = ["derive"] }
 infer = "0.19"
 regex = "1"

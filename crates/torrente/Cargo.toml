@@ -13,3 +13,13 @@ name = "torrente"
 path = "src/main.rs"
 
 [dependencies]
+torrente-core.workspace = true
+torrente-tui.workspace = true
+torrente-sam.workspace = true
+torrente-i2pd.workspace = true
+tokio.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
