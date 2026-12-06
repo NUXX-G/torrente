@@ -5,7 +5,7 @@ each section.
 
 ## General
 
-- **Rust 2021, MSRV 1.86, Cargo workspace.** One crate per responsibility as listed in SPEC §3.
+- **Rust 2021, MSRV 1.92 (was 1.86; raised for arti, phase 8), Cargo workspace.** One crate per responsibility as listed in SPEC §3.
   An extra small crate, `torrente-http`, holds a minimal HTTP/1.1 client and server shared by
   trackers (over I2P), RSS/search (over I2P), antimalware APIs (over Tor) and the remote control
   (over I2P). Discarded: `reqwest`/`hyper` clients, because they are built around DNS resolution
@@ -230,3 +230,59 @@ each section.
 - **Persistent identity without state encryption** is allowed but the Settings screen warns
   that the key is stored unencrypted (privacy > comfort, but not forcing a password on
   people who choose persistence for ratio trackers).
+
+## Antimalware, quarantine, Tor (phase 8)
+
+- **Quarantine per torrent**: new torrents download into `<quarantine>/<info hash>/` (no name
+  clashes). Moving out uses `Engine::move_storage` (rename, or copy + delete across
+  filesystems; refuses to overwrite; peers dropped during the move are redialled at once).
+- **Decision per torrent, verdict per file.** The data moves as a whole, so the torrent leaves
+  quarantine only when every analysed file is releasable (CLEAN, or UNKNOWN unless
+  `confirm_unknown`). A held torrent is **paused** first (no sharing of suspect data), then the
+  alert is raised. Files analysed: wanted files plus skipped files that have data on disk
+  (pieces span file boundaries); nothing analysed → held, never released blindly.
+- **Files that complete later** (un-skipped after release) are analysed where they are; a bad
+  verdict pauses the torrent and raises the alert again. Analysis runs from a *reconcile* step
+  (every completed file without a full report), triggered by FileCompleted, at start-up and
+  after missed events — not by trusting each event's path. Reports made while a file was
+  partial are redone when it completes.
+- **Combining**: any MALICIOUS → MALICIOUS; any SUSPICIOUS or file-type finding →
+  SUSPICIOUS; else CLEAN if any engine analysed it; ERROR if all failed; else UNKNOWN.
+  VirusTotal: ≥3 malicious engines → MALICIOUS, 1–2 or any suspicious → SUSPICIOUS (single
+  detections are often false positives: hold, don't condemn).
+- **ClamAV**: clamd via a Unix socket only in non-world-writable directories owned by
+  root/clamav (`/tmp` dropped); loopback TCP only when configured (`scan.clamd_tcp`, validated
+  as loopback) — any local user could listen on 3310 and answer "OK". Otherwise `clamscan`
+  with `--alert-exceeds-max=yes`. Content over ClamAV's limits is UNKNOWN, never CLEAN.
+  Replies are parsed after the *last* `": "` (paths come from the torrent).
+- **Verdict cache**: online verdicts only (local engines are cheap and private), key
+  `scan.<engine>.<sha256>` in the state store (sealed when encryption is on), 30 days (1 day for
+  UNKNOWN), errors never cached. Only when `keep_history` is on: the cache is itself a list of
+  what you downloaded.
+- **Tor: arti-client 0.49** (`tokio`, `rustls`, `compression`, `static-sqlite`; no OpenSSL, no
+  system SQLite). Lazy bootstrap on the first lookup; state/cache under `data_dir/tor`. Names
+  are resolved by the exit. Pinning an older arti to keep MSRV 1.86 was rejected: an outdated
+  Tor client misses security fixes and protocol updates (privacy > comfort), so MSRV → 1.92.
+- **Advisories through arti** (ignored with reasons in `deny.toml` / `.cargo/audit.toml`):
+  rsa Marvin (only public-key verification is used), crypto-bigint 0.5 (lockfile only, not
+  compiled), and unmaintained notices (paste, humantime, chrono, bincode). Review on each arti
+  upgrade.
+- **TLS for lookups**: rustls + ring + webpki-roots, built per request, certificate checked.
+  ring lacks post-quantum key exchange (rustls deprecates its provider for that); aws-lc-rs
+  would add a C/NASM toolchain on every platform. Lookups already run inside Tor. Revisit.
+- **API formats verified against official docs** (2026-12): VirusTotal v3 `GET
+  /api/v3/files/{hash}`, `x-apikey`, `last_analysis_stats`, 404 NotFoundError; free tier
+  4/min, 500/day. MalwareBazaar `POST https://mb-api.abuse.ch/api/v1/` `query=get_info`,
+  `Auth-Key` header (required), `query_status` `ok`/`hash_not_found`, `signature`.
+  MetaDefender Cloud `GET https://api.metadefender.com/v4/hash/{hash}`, `apikey` header.
+  Hybrid Analysis: endpoint `GET /api/v2/overview/{sha256}` with `api-key` from the vendor's
+  official client (VxAPI); public docs are client-rendered and could not be read.
+  **Not confirmed**: MetaDefender result codes and Hybrid Analysis verdict fields, so those
+  parsers are fail-safe — they can only raise SUSPICIOUS/MALICIOUS or give UNKNOWN, never
+  CLEAN. Such an engine can never release a file that would not have been released without it.
+- **Tor exits blocked**: VirusTotal's front end answered an HTML 403 to a Tor exit in the live
+  test; reported as "the service refused the connection (it may block Tor exits)", never
+  retried directly. The user may opt into `direct_connection` (warned).
+- **Disclosure gate**: an online engine runs only if `enabled` **and** `disclosure_accepted`
+  (the user saw what is sent and to whom). Keys live in the OS keyring (`keyring` crate,
+  service `torrente`); a missing key is an ERROR verdict that says how to add one.
