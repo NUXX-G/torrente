@@ -9,8 +9,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use torrente_core::api::Api;
-use torrente_core::ipc::{self, IpcClient};
 use torrente_core::crypto::{prepare_state, CryptoError, PasswordPrompt};
+use torrente_core::ipc::{self, IpcClient};
 use torrente_core::service::{self, Service, ServiceOptions};
 use torrente_core::{Config, Paths};
 

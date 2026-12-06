@@ -13,7 +13,9 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
-use crate::api::{AddRequest, Api, ApiError, ApiResult, Detail, Priority, Status, TorrentInfo};
+use crate::api::{
+    AddRequest, Api, ApiError, ApiResult, Detail, Priority, PrivacyChange, Status, TorrentInfo,
+};
 use crate::fsutil::write_private;
 use crate::paths::Paths;
 
@@ -56,6 +58,9 @@ pub enum Request {
     SetSequential {
         id: String,
         on: bool,
+    },
+    SetPrivacy {
+        change: PrivacyChange,
     },
     SetGlobalLimits {
         down: u64,
@@ -140,6 +145,7 @@ async fn dispatch(api: &dyn Api, req: Request) -> Reply {
             api.set_torrent_limits(&id, down, up).await.map(ok)
         }
         Request::MoveInQueue { id, up } => api.move_in_queue(&id, up).await.map(ok),
+        Request::SetPrivacy { change } => api.set_privacy(change).await.map(ok),
         Request::Shutdown => api.shutdown().await.map(ok),
     };
     r.unwrap_or_else(|e| Reply::Err(e.0))
@@ -394,6 +400,9 @@ impl Api for IpcClient {
     }
     async fn set_global_limits(&self, down: u64, up: u64) -> ApiResult<()> {
         self.call_as(Request::SetGlobalLimits { down, up }).await
+    }
+    async fn set_privacy(&self, change: PrivacyChange) -> ApiResult<()> {
+        self.call_as(Request::SetPrivacy { change }).await
     }
     async fn set_torrent_limits(&self, id: &str, down: u64, up: u64) -> ApiResult<()> {
         self.call_as(Request::SetTorrentLimits {

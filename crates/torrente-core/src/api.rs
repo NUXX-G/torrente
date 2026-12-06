@@ -20,6 +20,16 @@ impl ApiError {
 
 pub type ApiResult<T> = Result<T, ApiError>;
 
+/// A change of the privacy settings that need a new I2P session.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrivacyChange {
+    pub profile: Option<crate::config::TunnelProfile>,
+    pub identity: Option<crate::config::IdentityMode>,
+    /// Throw away the persistent identity and create a new address.
+    pub regenerate_identity: bool,
+}
+
 /// Makes text from the network safe to print: control characters (terminal escape
 /// sequences, C1 controls) and bidirectional overrides (text spoofing) become U+FFFD.
 pub fn clean(s: &str) -> String {
@@ -409,6 +419,11 @@ pub trait Api: Send + Sync {
     async fn set_torrent_limits(&self, id: &str, down: u64, up: u64) -> ApiResult<()>;
     async fn move_in_queue(&self, id: &str, up: bool) -> ApiResult<()>;
     /// Stops the service (daemon) — announces "stopped" and saves the state.
+    /// Changes the tunnel profile and/or identity mode, or regenerates the persistent
+    /// identity. The I2P session is re-created (traffic pauses meanwhile: kill switch).
+    async fn set_privacy(&self, _change: PrivacyChange) -> ApiResult<()> {
+        Err(ApiError::new("not supported"))
+    }
     async fn shutdown(&self) -> ApiResult<()>;
 }
 

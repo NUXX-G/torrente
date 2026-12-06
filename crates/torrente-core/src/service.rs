@@ -20,8 +20,8 @@ use torrente_i2pd::{sam_available, sam_help, RouterConfig, RouterManager, Router
 use torrente_sam::{SamConfig, Session, SessionOptions, SessionStyle, TunnelSettings};
 
 use crate::api::{
-    AddRequest, AddSource, Api, ApiError, ApiResult, Detail, Priority, RouterState, Status,
-    TorrentInfo,
+    AddRequest, AddSource, Api, ApiError, ApiResult, Detail, Priority, PrivacyChange, RouterState,
+    Status, TorrentInfo,
 };
 use crate::config::{Config, IdentityMode, RouterKind, TunnelProfile};
 use crate::paths::Paths;
@@ -63,6 +63,8 @@ pub struct Service {
     session: Mutex<SessionInfo>,
     current: Mutex<Option<Session>>,
     shutdown_tx: watch::Sender<bool>,
+    /// Bumped to make the supervisor drop the session and create a new one.
+    restart_tx: watch::Sender<u64>,
     sam_override: Option<SamConfig>,
 }
 
@@ -144,6 +146,7 @@ impl Service {
             session: Mutex::new(SessionInfo::default()),
             current: Mutex::new(None),
             shutdown_tx,
+            restart_tx: watch::channel(0).0,
             sam_override: opts.sam_override,
         });
         tokio::spawn(svc.clone().supervise());
@@ -330,12 +333,15 @@ impl Service {
             if let Some(r) = self.router.lock().expect("router").as_ref() {
                 r.set_status(torrente_i2pd::RouterStatus::Ready);
             }
-            // Hold until the session dies (kill switch) or we stop.
+            // Hold until the session dies (kill switch), settings need a new one, or we stop.
             let mut st = session.state();
-            tokio::select! {
-                _ = st.wait_for(|s| *s != torrente_sam::SessionState::Ready) => {}
-                _ = shutdown.changed() => {}
-            }
+            let mut restart = self.restart_tx.subscribe();
+            restart.mark_unchanged();
+            let restarting = tokio::select! {
+                _ = st.wait_for(|s| *s != torrente_sam::SessionState::Ready) => false,
+                _ = restart.changed() => true,
+                _ = shutdown.changed() => false,
+            };
             // Kill switch: no transport until a new session exists.
             self.engine.set_transport(OfflineTransport::new());
             self.save_dht_nodes();
@@ -348,7 +354,11 @@ impl Service {
                 info.address = None;
                 info.since = None;
             }
-            if !self.stopping() {
+            if restarting {
+                self.set_router_state(RouterState::Integrating);
+                self.set_error(None);
+                backoff = Duration::from_secs(2);
+            } else if !self.stopping() {
                 self.set_router_state(RouterState::Down);
                 self.set_error(Some("the I2P session was lost; reconnecting".into()));
             }
@@ -595,6 +605,32 @@ impl Api for Service {
         Ok(())
     }
 
+    async fn set_privacy(&self, change: PrivacyChange) -> ApiResult<()> {
+        let new_cfg = {
+            let mut cfg = self.cfg.write().expect("config");
+            if let Some(p) = change.profile {
+                cfg.privacy.tunnel_profile = p;
+            }
+            if let Some(i) = change.identity {
+                cfg.privacy.identity = i;
+            }
+            cfg.clone()
+        };
+        new_cfg.validate().map_err(ApiError::new)?;
+        let path = self.paths.config_file();
+        let to_save = new_cfg.clone();
+        tokio::task::spawn_blocking(move || to_save.save(&path))
+            .await
+            .map_err(ApiError::new)?
+            .map_err(ApiError::new)?;
+        // An ephemeral identity keeps no key; a regenerated one starts from scratch.
+        if change.regenerate_identity || new_cfg.privacy.identity == IdentityMode::Ephemeral {
+            self.state.delete(IDENTITY_KEY).map_err(ApiError::new)?;
+        }
+        self.restart_tx.send_modify(|g| *g += 1);
+        Ok(())
+    }
+
     async fn shutdown(&self) -> ApiResult<()> {
         if self.stopping() {
             return Ok(());
@@ -733,7 +769,76 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         let st = svc.status().await.unwrap();
         assert!(!st.kill_switch_engaged);
-        assert!(st.address.unwrap().ends_with(".b32.i2p"));
+        let first = st.address.unwrap();
+        assert!(first.ends_with(".b32.i2p"));
+
+        // Switching profile re-creates the session; an ephemeral identity gets a new address.
+        svc.set_privacy(PrivacyChange {
+            profile: Some(TunnelProfile::Balanced),
+            ..PrivacyChange::default()
+        })
+        .await
+        .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+        let second = loop {
+            let st = svc.status().await.unwrap();
+            if let Some(a) = st.address.filter(|a| *a != first) {
+                assert_eq!(st.tunnel_profile, "balanced");
+                break a;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "no new session");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        };
+        assert_ne!(first, second);
+        // The choice was saved.
+        let saved = Config::load(&Paths::under(d.path()).config_file()).unwrap();
+        assert_eq!(saved.privacy.tunnel_profile, TunnelProfile::Balanced);
+
+        // Persistent identity: the same address survives a session restart; regenerating
+        // gives a new one.
+        svc.set_privacy(PrivacyChange {
+            identity: Some(IdentityMode::Persistent),
+            ..PrivacyChange::default()
+        })
+        .await
+        .unwrap();
+        let wait_new = |old: String| {
+            let svc = svc.clone();
+            async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+                loop {
+                    if let Some(a) = svc.status().await.unwrap().address.filter(|a| *a != old) {
+                        return a;
+                    }
+                    assert!(tokio::time::Instant::now() < deadline, "no new session");
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+            }
+        };
+        let persistent = wait_new(second).await;
+        svc.set_privacy(PrivacyChange::default()).await.unwrap(); // restart only
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let mut rs = svc.router_state();
+        tokio::time::timeout(
+            Duration::from_secs(180),
+            rs.wait_for(|s| *s == RouterState::Ready),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            svc.status().await.unwrap().address,
+            Some(persistent.clone())
+        );
+        svc.set_privacy(PrivacyChange {
+            regenerate_identity: true,
+            ..PrivacyChange::default()
+        })
+        .await
+        .unwrap();
+        let regenerated = wait_new(persistent).await;
+        assert!(regenerated.ends_with(".b32.i2p"));
         svc.shutdown().await.unwrap();
     }
 }
