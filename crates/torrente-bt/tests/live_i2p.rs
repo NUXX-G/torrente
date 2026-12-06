@@ -202,8 +202,12 @@ async fn dht_over_real_i2p() {
         },
         ..SessionOptions::default()
     };
-    let sa = Session::create(cfg.clone(), primary()).await.expect("primary A");
-    let sb = Session::create(cfg.clone(), primary()).await.expect("primary B");
+    let sa = Session::create(cfg.clone(), primary())
+        .await
+        .expect("primary A");
+    let sb = Session::create(cfg.clone(), primary())
+        .await
+        .expect("primary B");
     let a = Dht::new(SamDhtNet::new(&sa, 7200).await.expect("dht A"), 7200);
     let b = Dht::new(SamDhtNet::new(&sb, 7300).await.expect("dht B"), 7300);
     let b_addr = NodeAddr {
@@ -228,7 +232,10 @@ async fn dht_over_real_i2p() {
     tokio::time::sleep(Duration::from_secs(10)).await;
     let found = b.get_peers(ih, false).await;
     assert!(
-        found.peers.iter().any(|p| p.hash() == sa.destination().hash()),
+        found
+            .peers
+            .iter()
+            .any(|p| p.hash() == sa.destination().hash()),
         "{found:?}"
     );
     eprintln!("DHT announce + lookup over I2P in {:?}", t0.elapsed());

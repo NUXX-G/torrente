@@ -728,4 +728,22 @@ async fn dht_finds_peers_without_trackers() {
         std::fs::read(a_dir.path().join("set/d.bin")).unwrap(),
         files[0].1
     );
+
+    // A bare magnet (no trackers, no peer hints) resolves through the DHT too.
+    let c_t = net.node(133);
+    let (c_dht, _) = dht_of(133);
+    assert!(c_dht.ping(&boot).await);
+    let c_dir = tempfile::tempdir().unwrap();
+    let c = Engine::new(c_t, settings());
+    c.set_dht(Some(c_dht));
+    let magnet =
+        torrente_bt::Magnet::parse(&format!("magnet:?xt=urn:btih:{}", meta.info_hash.to_hex()))
+            .unwrap();
+    c.add(Source::Magnet(magnet), AddOptions::new(c_dir.path().into()))
+        .unwrap();
+    wait_for(&c, |s| s.state == TorrentState::Seeding, 30).await;
+    assert_eq!(
+        std::fs::read(c_dir.path().join("set/d.bin")).unwrap(),
+        files[0].1
+    );
 }
