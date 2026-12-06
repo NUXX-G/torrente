@@ -116,7 +116,7 @@ async fn setup(node: u64, files: &[(&str, Vec<u8>)]) -> Setup {
 
 async fn wait_status(q: &Quarantine, id: &torrente_bt::InfoHash, want: Status) {
     for _ in 0..300 {
-        if q.record(id).map(|r| r.status) == Some(want.clone()) {
+        if q.record(id).map(|r| r.status) == Some(want) {
             return;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
