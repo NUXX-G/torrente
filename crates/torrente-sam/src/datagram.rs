@@ -182,6 +182,19 @@ fn parse_port_kv(token: &str, from: &mut u16, to: &mut u16) -> bool {
 /// Parses a datagram forwarded to our UDP port. The header is one or more text lines
 /// (sender and/or `KEY=value` port information), optionally followed by an empty line.
 pub(crate) fn parse_forwarded(kind: DatagramKind, pkt: &[u8]) -> Option<ReceivedDatagram> {
+    // Raw datagrams: the header (`HEADER=true`) is optional; i2pd ignores that option and
+    // forwards the bare payload. A payload is taken as headed only if it starts like one.
+    if kind == DatagramKind::Raw && !is_header_start(pkt) {
+        if pkt.is_empty() {
+            return None;
+        }
+        return Some(ReceivedDatagram {
+            sender: Sender::Unknown,
+            from_port: 0,
+            to_port: 0,
+            payload: pkt.to_vec(),
+        });
+    }
     let mut rest = pkt;
     let mut from_port = 0;
     let mut to_port = 0;
@@ -240,6 +253,10 @@ pub(crate) fn parse_forwarded(kind: DatagramKind, pkt: &[u8]) -> Option<Received
     })
 }
 
+fn is_header_start(b: &[u8]) -> bool {
+    b.starts_with(b"FROM_PORT=") || b.starts_with(b"TO_PORT=") || b.starts_with(b"PROTOCOL=")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,6 +292,28 @@ mod tests {
         assert_eq!(d.sender, Sender::Unknown);
         assert_eq!((d.from_port, d.to_port), (6969, 7000));
         assert_eq!(d.payload, b"\x00\x00\x00\x01rest");
+    }
+
+    #[test]
+    fn raw_without_header() {
+        // i2pd forwards raw datagrams without any header.
+        let d = parse_forwarded(DatagramKind::Raw, b"d1:y1:re").unwrap();
+        assert_eq!((d.from_port, d.to_port), (0, 0));
+        assert_eq!(d.payload, b"d1:y1:re");
+        let bin = b"\x00\x00\x00\x01\x12\x34\x56\x78rest";
+        assert_eq!(
+            parse_forwarded(DatagramKind::Raw, bin).unwrap().payload,
+            bin
+        );
+    }
+
+    #[test]
+    fn repliable_without_ports() {
+        // i2pd: "<destination>\n<payload>".
+        let pkt = format!("{}\nd1:y1:qe", dest_b64());
+        let d = parse_forwarded(DatagramKind::Repliable, pkt.as_bytes()).unwrap();
+        assert_eq!((d.from_port, d.to_port), (0, 0));
+        assert_eq!(d.payload, b"d1:y1:qe");
     }
 
     #[test]

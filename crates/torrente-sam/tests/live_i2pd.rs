@@ -148,3 +148,75 @@ async fn primary_session_datagrams() {
     assert_eq!(got.payload, b"d1:y1:qe");
     assert_eq!(got.sender, Sender::Destination(a.destination().clone()));
 }
+
+/// Query/response pattern used by the I2P DHT: repliable datagram A:7200 → B:7300, then a raw
+/// reply B:7301 → A:7201. Checks the ports the bridge reports on both legs.
+#[tokio::test(flavor = "multi_thread")]
+async fn repliable_query_raw_reply() {
+    let Some(cfg) = live_config() else { return };
+    if std::env::var("TORRENTE_LIVE_DATAGRAMS").is_err() {
+        eprintln!("TORRENTE_LIVE_DATAGRAMS not set: skipping");
+        return;
+    }
+    let a = Session::create(cfg.clone(), fast_opts(SessionStyle::Primary))
+        .await
+        .expect("primary A");
+    let b = Session::create(cfg.clone(), fast_opts(SessionStyle::Primary))
+        .await
+        .expect("primary B");
+    let aq = a
+        .add_datagram(DatagramKind::Repliable, 7200)
+        .await
+        .expect("A query");
+    let ar = a
+        .add_datagram(DatagramKind::Raw, 7201)
+        .await
+        .expect("A raw");
+    let bq = b
+        .add_datagram(DatagramKind::Repliable, 7300)
+        .await
+        .expect("B query");
+    let br = b
+        .add_datagram(DatagramKind::Raw, 7301)
+        .await
+        .expect("B raw");
+    let target = b.destination().to_b64();
+    let recv = tokio::spawn(async move { bq.recv().await });
+    for _ in 0..36 {
+        aq.send_to(&target, 7300, b"ping").await.unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        if recv.is_finished() {
+            break;
+        }
+    }
+    let got = tokio::time::timeout(Duration::from_secs(5), recv)
+        .await
+        .expect("query received")
+        .unwrap()
+        .unwrap();
+    eprintln!(
+        "query: from_port={} to_port={} sender_ok={}",
+        got.from_port,
+        got.to_port,
+        got.sender == Sender::Destination(a.destination().clone())
+    );
+    let back = a.destination().to_b64();
+    let recv = tokio::spawn(async move { ar.recv().await });
+    for _ in 0..24 {
+        br.send_to(&back, 7201, b"pong").await.unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        if recv.is_finished() {
+            break;
+        }
+    }
+    let got = tokio::time::timeout(Duration::from_secs(5), recv)
+        .await
+        .expect("raw reply received")
+        .unwrap()
+        .unwrap();
+    eprintln!(
+        "reply: from_port={} to_port={} payload={:?}",
+        got.from_port, got.to_port, got.payload
+    );
+    assert_eq!(got.payload, b"pong");
+}

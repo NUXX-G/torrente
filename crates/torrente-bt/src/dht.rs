@@ -90,6 +90,15 @@ pub fn node_id_for(hash: &[u8; 32], port: u16) -> [u8; 20] {
     id
 }
 
+/// The query port a secure node ID encodes (bytes 4..6 = hash 4..6 XOR port).
+pub fn port_from_node_id(id: &[u8; 20], hash: &[u8; 32]) -> Option<u16> {
+    if id[..4] != hash[..4] {
+        return None;
+    }
+    let p = u16::from_be_bytes([id[4] ^ hash[4], id[5] ^ hash[5]]);
+    (p != 0).then_some(p)
+}
+
 pub fn node_id_valid(id: &[u8; 20], hash: &[u8; 32], port: u16) -> bool {
     let p = port.to_be_bytes();
     id[..4] == hash[..4] && id[4] == hash[4] ^ p[0] && id[5] == hash[5] ^ p[1]
@@ -545,8 +554,18 @@ impl Dht {
         else {
             return;
         };
+        // Secure node ID rule. Some SAM bridges (i2pd) do not report the source port of a
+        // forwarded datagram (0): then the port is the one the node ID encodes.
+        let port = if port == 0 {
+            match port_from_node_id(&id, &hash) {
+                Some(p) => p,
+                None => return,
+            }
+        } else {
+            port
+        };
         if !node_id_valid(&id, &hash, port) {
-            return; // secure node ID rule
+            return;
         }
         let addr = NodeAddr {
             hash,
@@ -695,6 +714,9 @@ pub struct SamDhtNet {
     response: torrente_sam::DatagramSocket,
     local: [u8; 32],
     rx: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Incoming>>,
+    session: torrente_sam::Session,
+    /// Full destinations of nodes known only by hash (looked up once, bounded).
+    resolved: Mutex<HashMap<[u8; 32], String>>,
 }
 
 impl SamDhtNet {
@@ -713,6 +735,8 @@ impl SamDhtNet {
             response,
             local: Destination::hash(session.destination()),
             rx: tokio::sync::Mutex::new(rx),
+            session: session.clone(),
+            resolved: Mutex::default(),
         });
         let weak = Arc::downgrade(&net);
         tokio::spawn(async move {
@@ -747,6 +771,31 @@ impl SamDhtNet {
     }
 }
 
+impl SamDhtNet {
+    /// Where to send a datagram: the full destination (some bridges do not accept b32
+    /// names in datagram headers), looked up when only the hash is known.
+    async fn target(&self, to: &NodeAddr) -> io::Result<String> {
+        if let Some(d) = &to.dest {
+            return Ok(d.to_b64());
+        }
+        if let Some(d) = self.resolved.lock().expect("resolved").get(&to.hash) {
+            return Ok(d.clone());
+        }
+        let d = self
+            .session
+            .lookup(&to.dial())
+            .await
+            .map_err(io_err)?
+            .to_b64();
+        let mut r = self.resolved.lock().expect("resolved");
+        if r.len() >= MAX_NODES {
+            r.clear();
+        }
+        r.insert(to.hash, d.clone());
+        Ok(d)
+    }
+}
+
 fn io_err(e: torrente_sam::Error) -> io::Error {
     io::Error::other(e.to_string())
 }
@@ -754,14 +803,16 @@ fn io_err(e: torrente_sam::Error) -> io::Error {
 #[async_trait]
 impl DhtNet for SamDhtNet {
     async fn send_query(&self, to: &NodeAddr, payload: &[u8]) -> io::Result<()> {
+        let dest = self.target(to).await?;
         self.query
-            .send_to(&to.dial(), to.port, payload)
+            .send_to(&dest, to.port, payload)
             .await
             .map_err(io_err)
     }
     async fn send_raw(&self, to: &NodeAddr, port: u16, payload: &[u8]) -> io::Result<()> {
+        let dest = self.target(to).await?;
         self.response
-            .send_to(&to.dial(), port, payload)
+            .send_to(&dest, port, payload)
             .await
             .map_err(io_err)
     }
