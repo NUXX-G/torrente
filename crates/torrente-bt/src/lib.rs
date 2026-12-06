@@ -4,9 +4,8 @@
 //! SAM streams on I2P, in tests over an in-memory network. It never opens sockets, never
 //! resolves DNS and ignores every tracker or peer that is not an I2P destination.
 #![forbid(unsafe_code)]
-
 pub mod bencode;
-
+pub mod create;
 pub mod engine;
 pub mod ext;
 pub mod magnet;
@@ -15,7 +14,7 @@ pub mod pathsafe;
 pub mod peer;
 pub mod pieces;
 pub mod ratelimit;
-
+pub mod resume;
 pub mod storage;
 pub mod torrent;
 pub mod tracker;

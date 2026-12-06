@@ -17,6 +17,9 @@ thiserror.workspace = true
 tracing.workspace = true
 directories.workspace = true
 url.workspace = true
+redb.workspace = true
+tokio.workspace = true
+torrente-bt.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -4,6 +4,8 @@
 pub mod config;
 pub mod fsutil;
 pub mod paths;
+pub mod state;
+pub mod torrents;
 
 pub use config::Config;
 pub use paths::Paths;
