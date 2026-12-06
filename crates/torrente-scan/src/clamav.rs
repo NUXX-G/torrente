@@ -1,0 +1,302 @@
+//! Local ClamAV: the clamd daemon (INSTREAM over its socket) when it runs, otherwise the
+//! `clamscan` command. No network: clamd is only contacted on a local socket / loopback.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+use crate::{Hashes, ScanEngine, Verdict};
+
+const CHUNK: usize = 64 * 1024;
+const TIMEOUT: Duration = Duration::from_secs(600);
+
+/// How to reach ClamAV.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClamAccess {
+    #[cfg(unix)]
+    Socket(PathBuf),
+    /// clamd on loopback TCP (Windows default: 127.0.0.1:3310).
+    Tcp(std::net::SocketAddr),
+    /// `clamscan` binary (slow: loads the signatures for every file).
+    Command(PathBuf),
+}
+
+pub struct ClamAv {
+    access: ClamAccess,
+}
+
+impl ClamAv {
+    pub fn new(access: ClamAccess) -> ClamAv {
+        ClamAv { access }
+    }
+
+    /// Finds a running clamd or an installed clamscan.
+    pub async fn detect() -> Option<ClamAv> {
+        #[cfg(unix)]
+        for s in [
+            "/var/run/clamav/clamd.ctl",
+            "/run/clamav/clamd.ctl",
+            "/var/run/clamd.scan/clamd.sock",
+            "/run/clamd.scan/clamd.sock",
+            "/opt/homebrew/var/run/clamav/clamd.sock",
+            "/usr/local/var/run/clamav/clamd.sock",
+            "/tmp/clamd.socket",
+        ] {
+            let p = PathBuf::from(s);
+            if p.exists() && ping_unix(&p).await {
+                return Some(ClamAv::new(ClamAccess::Socket(p)));
+            }
+        }
+        let tcp: std::net::SocketAddr = ([127, 0, 0, 1], 3310).into();
+        if let Ok(Ok(mut s)) =
+            tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(tcp)).await
+        {
+            if ping(&mut s).await {
+                return Some(ClamAv::new(ClamAccess::Tcp(tcp)));
+            }
+        }
+        find_clamscan().map(|p| ClamAv::new(ClamAccess::Command(p)))
+    }
+
+    pub fn access(&self) -> &ClamAccess {
+        &self.access
+    }
+}
+
+/// Where to install ClamAV, per system (shown by `doctor` and the interface).
+pub fn install_hint() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "Install ClamAV from https://www.clamav.net/downloads (or `winget install Cisco.ClamAV`), run freshclam, then start clamd."
+    } else if cfg!(target_os = "macos") {
+        "Install ClamAV with `brew install clamav`, run `freshclam`, then start clamd."
+    } else {
+        "Install ClamAV with your package manager (e.g. `sudo apt install clamav-daemon` or `sudo dnf install clamav clamd`), then `sudo freshclam`."
+    }
+}
+
+fn find_clamscan() -> Option<PathBuf> {
+    let exe = if cfg!(windows) {
+        "clamscan.exe"
+    } else {
+        "clamscan"
+    };
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    if cfg!(windows) {
+        dirs.push(PathBuf::from(r"C:\Program Files\ClamAV"));
+    }
+    dirs.into_iter().map(|d| d.join(exe)).find(|p| p.is_file())
+}
+
+async fn ping<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S) -> bool {
+    let fut = async {
+        s.write_all(b"zPING\0").await.ok()?;
+        let mut buf = [0u8; 16];
+        let n = s.read(&mut buf).await.ok()?;
+        Some(buf[..n].starts_with(b"PONG"))
+    };
+    matches!(
+        tokio::time::timeout(Duration::from_secs(3), fut).await,
+        Ok(Some(true))
+    )
+}
+
+#[cfg(unix)]
+async fn ping_unix(p: &Path) -> bool {
+    match tokio::net::UnixStream::connect(p).await {
+        Ok(mut s) => ping(&mut s).await,
+        Err(_) => false,
+    }
+}
+
+/// Streams a file to clamd with INSTREAM and parses the reply.
+pub async fn instream<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, path: &Path) -> Verdict {
+    let fut = async {
+        let mut f = tokio::fs::File::open(path).await?;
+        s.write_all(b"zINSTREAM\0").await?;
+        let mut buf = vec![0u8; CHUNK];
+        loop {
+            let n = f.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            s.write_all(&(n as u32).to_be_bytes()).await?;
+            s.write_all(&buf[..n]).await?;
+        }
+        s.write_all(&0u32.to_be_bytes()).await?;
+        let mut reply = Vec::new();
+        let mut chunk = [0u8; 512];
+        loop {
+            let n = s.read(&mut chunk).await?;
+            if n == 0 || reply.len() > 4096 {
+                break;
+            }
+            reply.extend_from_slice(&chunk[..n]);
+            if reply.contains(&0) {
+                break;
+            }
+        }
+        Ok::<_, std::io::Error>(
+            String::from_utf8_lossy(&reply)
+                .trim_end_matches('\0')
+                .trim()
+                .to_owned(),
+        )
+    };
+    match tokio::time::timeout(TIMEOUT, fut).await {
+        Err(_) => Verdict::Error("ClamAV timed out".into()),
+        Ok(Err(e)) => Verdict::Error(format!("ClamAV: {e}")),
+        Ok(Ok(r)) => parse_reply(&r),
+    }
+}
+
+/// `stream: OK`, `stream: <Signature> FOUND`, or `... ERROR`.
+pub fn parse_reply(r: &str) -> Verdict {
+    let body = r.split_once(": ").map(|(_, b)| b).unwrap_or(r);
+    if body == "OK" {
+        Verdict::Clean
+    } else if let Some(sig) = body.strip_suffix(" FOUND") {
+        Verdict::Malicious(sig.chars().take(120).collect())
+    } else {
+        Verdict::Error(format!(
+            "ClamAV: {}",
+            body.chars().take(120).collect::<String>()
+        ))
+    }
+}
+
+#[async_trait]
+impl ScanEngine for ClamAv {
+    fn id(&self) -> &'static str {
+        "clamav"
+    }
+    fn local(&self) -> bool {
+        true
+    }
+    async fn scan(&self, path: &Path, _hashes: &Hashes) -> Verdict {
+        match &self.access {
+            #[cfg(unix)]
+            ClamAccess::Socket(p) => match tokio::net::UnixStream::connect(p).await {
+                Ok(mut s) => instream(&mut s, path).await,
+                Err(e) => Verdict::Error(format!("clamd: {e}")),
+            },
+            ClamAccess::Tcp(a) => match tokio::net::TcpStream::connect(a).await {
+                Ok(mut s) => instream(&mut s, path).await,
+                Err(e) => Verdict::Error(format!("clamd: {e}")),
+            },
+            ClamAccess::Command(exe) => {
+                let out = tokio::time::timeout(
+                    TIMEOUT,
+                    tokio::process::Command::new(exe)
+                        .arg("--no-summary")
+                        .arg("--stdout")
+                        .arg("--")
+                        .arg(path)
+                        .kill_on_drop(true)
+                        .output(),
+                )
+                .await;
+                match out {
+                    Err(_) => Verdict::Error("clamscan timed out".into()),
+                    Ok(Err(e)) => Verdict::Error(format!("clamscan: {e}")),
+                    Ok(Ok(o)) => match o.status.code() {
+                        Some(0) => Verdict::Clean,
+                        Some(1) => {
+                            let text = String::from_utf8_lossy(&o.stdout);
+                            let line = text.lines().find(|l| l.ends_with(" FOUND")).unwrap_or("");
+                            match parse_reply(line) {
+                                v @ Verdict::Malicious(_) => v,
+                                _ => Verdict::Malicious("ClamAV detection".into()),
+                            }
+                        }
+                        _ => Verdict::Error(format!(
+                            "clamscan: {}",
+                            String::from_utf8_lossy(&o.stderr)
+                                .chars()
+                                .take(120)
+                                .collect::<String>()
+                        )),
+                    },
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn replies() {
+        assert_eq!(parse_reply("stream: OK"), Verdict::Clean);
+        assert_eq!(
+            parse_reply("stream: Win.Test.EICAR_HDB-1 FOUND"),
+            Verdict::Malicious("Win.Test.EICAR_HDB-1".into())
+        );
+        assert!(matches!(
+            parse_reply("INSTREAM size limit exceeded. ERROR"),
+            Verdict::Error(_)
+        ));
+    }
+
+    /// A fake clamd that flags any stream containing "BAD".
+    async fn fake_clamd() -> std::net::SocketAddr {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    let mut cmd = [0u8; 10];
+                    s.read_exact(&mut cmd).await.unwrap();
+                    assert_eq!(&cmd, b"zINSTREAM\0");
+                    let mut data = Vec::new();
+                    loop {
+                        let mut len = [0u8; 4];
+                        s.read_exact(&mut len).await.unwrap();
+                        let n = u32::from_be_bytes(len) as usize;
+                        if n == 0 {
+                            break;
+                        }
+                        let mut chunk = vec![0u8; n];
+                        s.read_exact(&mut chunk).await.unwrap();
+                        data.extend(chunk);
+                    }
+                    let reply: &[u8] = if data.windows(3).any(|w| w == b"BAD") {
+                        b"stream: Test.Signature FOUND\0"
+                    } else {
+                        b"stream: OK\0"
+                    };
+                    s.write_all(reply).await.unwrap();
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn instream_protocol() {
+        let addr = fake_clamd().await;
+        let d = tempfile::tempdir().unwrap();
+        let good = d.path().join("good");
+        std::fs::write(&good, vec![7u8; 200_000]).unwrap();
+        let bad = d.path().join("bad");
+        let mut data = vec![1u8; 150_000];
+        data.extend_from_slice(b"BAD");
+        std::fs::write(&bad, data).unwrap();
+        let clam = ClamAv::new(ClamAccess::Tcp(addr));
+        let h = crate::hash::hash_file(&good).unwrap().0;
+        assert_eq!(clam.scan(&good, &h).await, Verdict::Clean);
+        assert_eq!(
+            clam.scan(&bad, &h).await,
+            Verdict::Malicious("Test.Signature".into())
+        );
+        // Nothing listening: an error, never "clean".
+        let dead = ClamAv::new(ClamAccess::Tcp("127.0.0.1:1".parse().unwrap()));
+        assert!(matches!(dead.scan(&good, &h).await, Verdict::Error(_)));
+    }
+}
