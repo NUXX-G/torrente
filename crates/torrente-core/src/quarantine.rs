@@ -160,6 +160,11 @@ impl Quarantine {
         }
     }
 
+    /// Drops the record of a torrent that could not be added.
+    pub fn discard(&self, id: &InfoHash) {
+        self.forget(id);
+    }
+
     fn forget(&self, id: &InfoHash) {
         let _ = self.state.delete(&key(id));
         self.locks.lock().expect("locks").remove(id);
@@ -208,9 +213,9 @@ impl Quarantine {
             me.catch_up();
             loop {
                 match events.recv().await {
-                    Ok(EngineEvent::FileCompleted { id, path, .. }) => {
+                    Ok(EngineEvent::FileCompleted { id, .. }) => {
                         let q = me.clone();
-                        tokio::spawn(async move { q.on_file(id, path).await });
+                        tokio::spawn(async move { q.reconcile(id).await });
                     }
                     Ok(EngineEvent::TorrentCompleted { id, .. }) => {
                         let q = me.clone();
@@ -229,59 +234,72 @@ impl Quarantine {
         })
     }
 
+    /// After start-up or missed events: finish completed torrents still in quarantine and
+    /// analyse any completed file that has no report yet (also for released torrents).
     fn catch_up(self: &Arc<Self>) {
         for s in self.engine.list() {
-            let pending = self
-                .record(&s.id)
-                .is_some_and(|r| matches!(r.status, Status::Downloading | Status::Scanning));
+            let Some(r) = self.record(&s.id) else {
+                continue;
+            };
+            let q = self.clone();
+            let pending = matches!(r.status, Status::Downloading | Status::Scanning);
             if pending && (s.completed_at.is_some() || s.progress >= 1.0) {
-                let q = self.clone();
                 tokio::spawn(async move { q.finish(s.id).await });
+            } else {
+                tokio::spawn(async move { q.reconcile(s.id).await });
             }
         }
     }
 
-    /// One file finished downloading: analyse it now.
-    async fn on_file(&self, id: InfoHash, path: PathBuf) {
+    /// Analyses every completed file without a report. A bad verdict on a torrent that
+    /// already left quarantine pauses it and raises the alert again.
+    pub async fn reconcile(&self, id: InfoHash) {
         let lock = self.lock(&id);
         let _g = lock.lock().await;
         let Some(mut rec) = self.record(&id) else {
             return;
         };
-        if rec.status == Status::Kept {
+        if matches!(rec.status, Status::Kept | Status::Scanning) {
             return;
         }
         let Ok(detail) = self.engine.detail(id).await else {
             return;
         };
-        let Ok(rel) = path.strip_prefix(&detail.snapshot.save_dir) else {
-            return;
-        };
-        let Some(f) = detail.files.iter().find(|f| f.path == rel) else {
-            return;
-        };
-        if rec
-            .reports
-            .iter()
-            .any(|r| r.path == f.path && r.size == f.size)
-        {
-            return; // already analysed (e.g. by `finish`)
-        }
         let kind = kind_of(&detail);
-        let report = self.analyse(&path, &f.path, f.size, kind).await;
-        let bad = !report
-            .verdict
-            .releasable(self.confirm_unknown.load(Ordering::Relaxed));
-        rec.reports.retain(|r| r.path != report.path);
-        rec.reports.push(report);
+        let mut changed = false;
+        let mut bad = false;
+        let confirm = self.confirm_unknown.load(Ordering::Relaxed);
+        for f in detail
+            .files
+            .iter()
+            .filter(|f| f.size > 0 && f.done >= f.size)
+        {
+            // A report made while the file was incomplete does not count.
+            if rec
+                .reports
+                .iter()
+                .any(|r| r.path == f.path && r.size == f.size && !r.partial)
+            {
+                continue;
+            }
+            let full = detail.snapshot.save_dir.join(&f.path);
+            let report = self
+                .analyse(&full, &f.path, f.size, kind, f.done < f.size)
+                .await;
+            bad |= !report.verdict.releasable(confirm);
+            rec.reports.retain(|r| r.path != report.path);
+            rec.reports.push(report);
+            changed = true;
+        }
+        if !changed {
+            return;
+        }
         if rec.status == Status::Released && bad {
             // Already out of quarantine: stop sharing and ask the user again.
             let _ = self.engine.pause(id).await;
             rec.status = Status::Held;
-            self.put(&id, &rec);
-        } else {
-            self.put(&id, &rec);
         }
+        self.put(&id, &rec);
     }
 
     /// The torrent completed: analyse what is missing and decide.
@@ -300,29 +318,33 @@ impl Quarantine {
             return;
         };
         let kind = kind_of(&detail);
-        let wanted: Vec<_> = detail
-            .files
-            .iter()
-            .filter(|f| f.priority != FilePriority::Skip && f.size > 0)
-            .collect();
-        let mut reports = Vec::with_capacity(wanted.len());
-        for f in wanted {
+        // Everything that will move with the torrent: wanted files, and skipped files that
+        // have data on disk anyway (pieces span file boundaries; a file may have been
+        // skipped after it downloaded). Earlier reports are kept, so a bad one still counts.
+        for f in detail.files.iter().filter(|f| f.size > 0) {
+            let full = detail.snapshot.save_dir.join(&f.path);
+            let present = f.priority != FilePriority::Skip || f.done > 0 || full.exists();
             let known = rec
                 .reports
                 .iter()
-                .position(|r| r.path == f.path && r.size == f.size);
-            let report = match known {
-                Some(i) => rec.reports.swap_remove(i),
-                None => {
-                    let full = detail.snapshot.save_dir.join(&f.path);
-                    self.analyse(&full, &f.path, f.size, kind).await
-                }
-            };
-            reports.push(report);
+                .any(|r| r.path == f.path && r.size == f.size);
+            if present && !known {
+                let report = self
+                    .analyse(&full, &f.path, f.size, kind, f.done < f.size)
+                    .await;
+                rec.reports.retain(|r| r.path != report.path);
+                rec.reports.push(report);
+            }
         }
-        rec.reports = reports;
         let confirm = self.confirm_unknown.load(Ordering::Relaxed);
-        if rec.reports.iter().all(|r| r.verdict.releasable(confirm)) {
+        let has_data = detail.files.iter().any(|f| f.size > 0);
+        if has_data && rec.reports.is_empty() {
+            // Nothing analysed: never release blindly.
+            let _ = self.engine.pause(id).await;
+            rec.status = Status::Held;
+            rec.note = Some("no file could be analysed".into());
+            self.put(&id, &rec);
+        } else if rec.reports.iter().all(|r| r.verdict.releasable(confirm)) {
             match self.release(id, &detail, &rec).await {
                 Ok(()) => {
                     rec.status = Status::Released;
@@ -363,7 +385,14 @@ impl Quarantine {
     }
 
     /// Hashes, file-type checks, then engines (local first; online through the cache).
-    async fn analyse(&self, full: &Path, rel: &Path, size: u64, kind: TorrentKind) -> FileReport {
+    async fn analyse(
+        &self,
+        full: &Path,
+        rel: &Path,
+        size: u64,
+        kind: TorrentKind,
+        partial: bool,
+    ) -> FileReport {
         let (p, name) = (full.to_path_buf(), rel.to_path_buf());
         let pre = tokio::task::spawn_blocking(move || {
             let findings = torrente_scan::inspect(&p, &name, kind);
@@ -386,6 +415,7 @@ impl Quarantine {
                     findings: Vec::new(),
                     engines: Vec::new(),
                     verdict: Verdict::Error(format!("cannot read the file: {e}")),
+                    partial,
                 }
             }
         };
@@ -419,6 +449,7 @@ impl Quarantine {
             findings,
             engines: results,
             verdict,
+            partial,
         }
     }
 

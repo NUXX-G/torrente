@@ -63,6 +63,8 @@ impl Api for Fake {
             peers: 7,
             latency_ms: Some(2400),
             state_encrypted: false,
+            quarantine_held: 1,
+            scan_engines: vec!["clamav".into()],
             tor: Some("off".into()),
             session_uptime_secs: None,
         })

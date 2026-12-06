@@ -9,7 +9,9 @@ use async_trait::async_trait;
 use torrente_bt::create::{create_torrent, CreateOptions};
 use torrente_bt::transport::memory::MemoryNetwork;
 use torrente_bt::transport::Transport;
-use torrente_bt::{AddOptions, Engine, EngineSettings, Metainfo, PeerSource, Source, TorrentState};
+use torrente_bt::{
+    AddOptions, Engine, EngineSettings, FilePriority, Metainfo, PeerSource, Source, TorrentState,
+};
 use torrente_core::quarantine::{Action, Quarantine, Status};
 use torrente_core::state::{Plain, State};
 use torrente_scan::{Hashes, ScanEngine, Verdict};
@@ -43,7 +45,7 @@ struct Setup {
     _seeder: Engine,
 }
 
-async fn setup(node: u64, files: &[(&str, Vec<u8>)]) -> Setup {
+async fn setup(node: u64, files: &[(&str, Vec<u8>)], skip: &[usize]) -> Setup {
     let net = MemoryNetwork::new();
     let s_t = net.node(node);
     let l_t = net.node(node + 1);
@@ -89,6 +91,12 @@ async fn setup(node: u64, files: &[(&str, Vec<u8>)]) -> Setup {
     leecher
         .add(Source::Metainfo(meta), AddOptions::new(q.dir_for(&id)))
         .unwrap();
+    for &i in skip {
+        leecher
+            .set_file_priority(id, i, FilePriority::Skip)
+            .await
+            .unwrap();
+    }
     // Let the seeder finish checking before the leecher connects.
     for _ in 0..100 {
         if seeder
@@ -148,6 +156,7 @@ async fn clean_torrents_leave_quarantine() {
             ("film.mkv", blob(200_000, 1)),
             ("notes.txt", blob(3_000, 2)),
         ],
+        &[],
     )
     .await;
     wait_status(&s.q, &s.id, Status::Released).await;
@@ -172,6 +181,7 @@ async fn suspicious_files_are_held_until_released() {
     let s = setup(
         152,
         &[("film.mkv", blob(200_000, 3)), ("film.mp4.exe", exe)],
+        &[],
     )
     .await;
     wait_status(&s.q, &s.id, Status::Held).await;
@@ -200,7 +210,12 @@ async fn suspicious_files_are_held_until_released() {
 async fn malware_can_be_deleted() {
     let mut bad = blob(50_000, 4);
     bad.extend_from_slice(b"EVIL");
-    let s = setup(154, &[("song.mp3", bad), ("cover.jpg", blob(9_000, 5))]).await;
+    let s = setup(
+        154,
+        &[("song.mp3", bad), ("cover.jpg", blob(9_000, 5))],
+        &[],
+    )
+    .await;
     wait_status(&s.q, &s.id, Status::Held).await;
     let rec = s.q.record(&s.id).unwrap();
     assert!(rec
@@ -218,4 +233,28 @@ async fn malware_can_be_deleted() {
     assert!(!s.q.dir_for(&s.id).exists());
     assert!(!s.final_dir.exists());
     assert!(s.leecher.list().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_completed_after_release_are_still_analysed() {
+    let mut bad = blob(60_000, 6);
+    bad.extend_from_slice(b"EVIL");
+    // b.bin is skipped: the torrent completes and leaves quarantine without it.
+    let s = setup(156, &[("a.mkv", blob(100_000, 7)), ("b.bin", bad)], &[1]).await;
+    wait_status(&s.q, &s.id, Status::Released).await;
+    assert!(s.final_dir.join("set/a.mkv").is_file());
+    // Un-skipped later: it downloads into the destination and is analysed there.
+    s.leecher
+        .set_file_priority(s.id, 1, FilePriority::Normal)
+        .await
+        .unwrap();
+    wait_status(&s.q, &s.id, Status::Held).await;
+    let rec = s.q.record(&s.id).unwrap();
+    let b = rec
+        .reports
+        .iter()
+        .find(|r| r.path.ends_with("b.bin") && !r.partial)
+        .unwrap();
+    assert!(matches!(b.verdict, Verdict::Malicious(_)));
+    wait_state(&s.leecher, TorrentState::Paused).await;
 }

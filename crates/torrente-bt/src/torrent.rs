@@ -824,9 +824,19 @@ impl Actor {
             TorrentCmd::Stop(..) => {}
             TorrentCmd::SetFilePriority(i, p) => {
                 if i < self.file_prio.len() {
+                    let was_complete = self.pm.as_ref().is_some_and(|pm| pm.is_complete());
                     self.file_prio[i] = p;
                     self.apply_priorities();
                     self.update_all_interest();
+                    let wants_more = !self.pm.as_ref().is_some_and(|pm| pm.is_complete());
+                    if was_complete && wants_more {
+                        // Peers dropped while we had everything we wanted (seed to seed)
+                        // may have what we want now: retry the healthy ones at once.
+                        let now = Instant::now();
+                        for kn in self.known.values_mut().filter(|k| k.failures == 0) {
+                            kn.next_try = kn.next_try.min(now);
+                        }
+                    }
                 }
             }
             TorrentCmd::SetSequential(s) => self.sequential = s,
@@ -1395,8 +1405,13 @@ impl Actor {
         self.moving = true;
         // Peer tasks read from the old location: drop them, they reconnect afterwards.
         let keys: Vec<[u8; 32]> = self.peers.keys().copied().collect();
+        let now = Instant::now();
         for k in keys {
             self.detach_peer(&k, &[]);
+            // Our choice, not theirs: dial them again right after the move.
+            if let Some(kn) = self.known.get_mut(&k) {
+                kn.next_try = now;
+            }
         }
         let tx = self.internal_tx.clone();
         tokio::spawn(async move {

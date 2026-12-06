@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::api::{
-    AddRequest, Api, ApiError, ApiResult, Detail, Priority, PrivacyChange, Status, TorrentInfo,
+    AddRequest, Api, ApiError, ApiResult, Detail, Priority, PrivacyChange, QuarantineAction,
+    QuarantineItem, Status, TorrentInfo,
 };
 use crate::fsutil::write_private;
 use crate::paths::Paths;
@@ -61,6 +62,11 @@ pub enum Request {
     },
     SetPrivacy {
         change: PrivacyChange,
+    },
+    Quarantine,
+    QuarantineAct {
+        id: String,
+        action: QuarantineAction,
     },
     SetGlobalLimits {
         down: u64,
@@ -146,6 +152,8 @@ async fn dispatch(api: &dyn Api, req: Request) -> Reply {
         }
         Request::MoveInQueue { id, up } => api.move_in_queue(&id, up).await.map(ok),
         Request::SetPrivacy { change } => api.set_privacy(change).await.map(ok),
+        Request::Quarantine => api.quarantine().await.map(ok),
+        Request::QuarantineAct { id, action } => api.quarantine_act(&id, action).await.map(ok),
         Request::Shutdown => api.shutdown().await.map(ok),
     };
     r.unwrap_or_else(|e| Reply::Err(e.0))
@@ -404,6 +412,16 @@ impl Api for IpcClient {
     async fn set_privacy(&self, change: PrivacyChange) -> ApiResult<()> {
         self.call_as(Request::SetPrivacy { change }).await
     }
+    async fn quarantine(&self) -> ApiResult<Vec<QuarantineItem>> {
+        self.call_as(Request::Quarantine).await
+    }
+    async fn quarantine_act(&self, id: &str, action: QuarantineAction) -> ApiResult<()> {
+        self.call_as(Request::QuarantineAct {
+            id: id.into(),
+            action,
+        })
+        .await
+    }
     async fn set_torrent_limits(&self, id: &str, down: u64, up: u64) -> ApiResult<()> {
         self.call_as(Request::SetTorrentLimits {
             id: id.into(),
@@ -454,6 +472,8 @@ mod tests {
                 peers: 7,
                 latency_ms: Some(2400),
                 state_encrypted: false,
+                quarantine_held: 0,
+                scan_engines: Vec::new(),
                 tor: None,
                 session_uptime_secs: None,
             })

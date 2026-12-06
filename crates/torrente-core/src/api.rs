@@ -364,9 +364,75 @@ pub struct Status {
     /// The local state is encrypted with a password.
     #[serde(default)]
     pub state_encrypted: bool,
+    /// Torrents held in quarantine waiting for a decision (alert).
+    #[serde(default)]
+    pub quarantine_held: u32,
+    /// Active antimalware engines (`clamav`, `virustotal`…). File-type checks always run.
+    #[serde(default)]
+    pub scan_engines: Vec<String>,
     /// Tor status when the antimalware lookups use it (phase 8).
     pub tor: Option<String>,
     pub session_uptime_secs: Option<u64>,
+}
+
+pub use crate::quarantine::Action as QuarantineAction;
+
+/// A torrent in quarantine.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuarantineItem {
+    pub id: String,
+    pub name: String,
+    /// downloading, scanning, held or kept.
+    pub status: String,
+    /// Where it goes when released.
+    pub destination: String,
+    /// Why a torrent that looked fine is still held.
+    pub note: Option<String>,
+    pub files: Vec<ScannedFile>,
+}
+
+/// Analysis of one file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScannedFile {
+    pub path: String,
+    pub size: u64,
+    /// clean, unknown, suspicious, malicious or error.
+    pub verdict: String,
+    pub detail: Option<String>,
+    pub sha256: String,
+    /// File-type findings, described.
+    pub findings: Vec<String>,
+    /// (engine, verdict, detail).
+    pub engines: Vec<(String, String, Option<String>)>,
+}
+
+impl ScannedFile {
+    pub fn from_report(r: &torrente_scan::FileReport) -> ScannedFile {
+        let opt = |d: Option<&str>| d.map(clean);
+        ScannedFile {
+            path: clean(&r.path.to_string_lossy()),
+            size: r.size,
+            verdict: r.verdict.label().into(),
+            detail: opt(r.verdict.detail()),
+            sha256: r.hashes.sha256.clone(),
+            findings: r
+                .findings
+                .iter()
+                .map(|f| clean(&torrente_scan::engine::describe(f)))
+                .collect(),
+            engines: r
+                .engines
+                .iter()
+                .map(|e| {
+                    (
+                        clean(&e.engine),
+                        e.verdict.label().into(),
+                        opt(e.verdict.detail()),
+                    )
+                })
+                .collect(),
+        }
+    }
 }
 
 /// How to add a torrent.
@@ -421,12 +487,20 @@ pub trait Api: Send + Sync {
     async fn set_global_limits(&self, down: u64, up: u64) -> ApiResult<()>;
     async fn set_torrent_limits(&self, id: &str, down: u64, up: u64) -> ApiResult<()>;
     async fn move_in_queue(&self, id: &str, up: bool) -> ApiResult<()>;
-    /// Stops the service (daemon) — announces "stopped" and saves the state.
+    /// Torrents in quarantine (downloading, being analysed, held or kept).
+    async fn quarantine(&self) -> ApiResult<Vec<QuarantineItem>> {
+        Ok(Vec::new())
+    }
+    /// Release (explicit confirmation), keep or delete a quarantined torrent.
+    async fn quarantine_act(&self, _id: &str, _action: QuarantineAction) -> ApiResult<()> {
+        Err(ApiError::new("not supported"))
+    }
     /// Changes the tunnel profile and/or identity mode, or regenerates the persistent
     /// identity. The I2P session is re-created (traffic pauses meanwhile: kill switch).
     async fn set_privacy(&self, _change: PrivacyChange) -> ApiResult<()> {
         Err(ApiError::new("not supported"))
     }
+    /// Stops the service (daemon) — announces "stopped" and saves the state.
     async fn shutdown(&self) -> ApiResult<()>;
 }
 

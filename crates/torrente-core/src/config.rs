@@ -575,6 +575,17 @@ impl Config {
                 )));
             }
         }
+        if let Some(a) = &self.scan.clamd_tcp {
+            // Files are streamed to clamd: never to another machine.
+            let ok = a
+                .parse::<std::net::SocketAddr>()
+                .is_ok_and(|a| a.ip().is_loopback());
+            if !ok {
+                return Err(ConfigError::Invalid(format!(
+                    "scan.clamd_tcp {a} must be a loopback address such as 127.0.0.1:3310"
+                )));
+            }
+        }
         if let Some(m) = &self.update.i2p_mirror {
             if !is_i2p_url(m) {
                 return Err(ConfigError::Invalid(

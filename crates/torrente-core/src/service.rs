@@ -25,6 +25,7 @@ use crate::api::{
 };
 use crate::config::{Config, IdentityMode, RouterKind, TunnelProfile};
 use crate::paths::Paths;
+use crate::quarantine::Quarantine;
 use crate::state::{Plain, Sealer, State};
 use crate::torrents;
 
@@ -58,6 +59,7 @@ pub struct Service {
     cfg: RwLock<Config>,
     engine: Engine,
     state: Arc<State>,
+    quarantine: Arc<Quarantine>,
     router: Mutex<Option<RouterManager>>,
     router_state: watch::Sender<RouterState>,
     session: Mutex<SessionInfo>,
@@ -135,12 +137,27 @@ impl Service {
             );
         }
         torrents::spawn_autosave(engine.clone(), state.clone(), Duration::from_secs(60));
+        let quarantine = Quarantine::new(
+            engine.clone(),
+            state.clone(),
+            cfg.quarantine_dir(&paths),
+            cfg.scan.confirm_unknown,
+            cfg.privacy.keep_history,
+        );
+        // Engines first: torrents that completed while we were stopped are analysed as soon
+        // as the quarantine task starts.
+        quarantine.set_engines(scan_engines(&cfg).await);
+        if !cfg.privacy.keep_history {
+            quarantine.set_cache(false);
+        }
+        quarantine.spawn();
         let (shutdown_tx, _) = watch::channel(false);
         let svc = Arc::new(Service {
             paths,
             cfg: RwLock::new(cfg),
             engine,
             state,
+            quarantine,
             router: Mutex::new(None),
             router_state: watch::channel(RouterState::Starting).0,
             session: Mutex::new(SessionInfo::default()),
@@ -449,14 +466,54 @@ impl Service {
             .save_dir
             .or(cfg.paths.download_dir.clone())
             .unwrap_or_else(Paths::default_download_dir);
-        let mut opts = AddOptions::new(save_dir);
+        // Download into quarantine; the data moves to `save_dir` once analysed.
+        let id = match &source {
+            Source::Magnet(m) => m.info_hash,
+            Source::Metainfo(m) => m.info_hash,
+        };
+        if self.engine.ids().contains(&id) {
+            return Err(ApiError::new(torrente_bt::EngineError::Duplicate));
+        }
+        self.quarantine.register(id, save_dir);
+        let mut opts = AddOptions::new(self.quarantine.dir_for(&id));
         opts.paused = req.paused;
         opts.sequential = req
             .sequential
             .unwrap_or(cfg.bittorrent.sequential_by_default);
-        let id = self.engine.add(source, opts).map_err(ApiError::new)?;
-        Ok(id.to_hex())
+        match self.engine.add(source, opts) {
+            Ok(id) => Ok(id.to_hex()),
+            Err(e) => {
+                self.quarantine.discard(&id);
+                Err(ApiError::new(e))
+            }
+        }
     }
+}
+
+/// Antimalware engines enabled in the configuration and available on this system.
+pub async fn scan_engines(cfg: &Config) -> Vec<Arc<dyn torrente_scan::ScanEngine>> {
+    use torrente_scan::clamav::{ClamAccess, ClamAv};
+    let mut out: Vec<Arc<dyn torrente_scan::ScanEngine>> = Vec::new();
+    if cfg.scan.clamav {
+        let configured = cfg
+            .scan
+            .clamd_tcp
+            .as_deref()
+            .and_then(|a| a.parse::<std::net::SocketAddr>().ok())
+            .filter(|a| a.ip().is_loopback());
+        let clam = match configured {
+            Some(a) => Some(ClamAv::new(ClamAccess::Tcp(a))),
+            None => ClamAv::detect().await,
+        };
+        match clam {
+            Some(c) => out.push(Arc::new(c)),
+            None => tracing::info!(
+                "ClamAV not found; only file-type checks will run. {}",
+                torrente_scan::clamav::install_hint()
+            ),
+        }
+    }
+    out
 }
 
 #[async_trait]
@@ -505,6 +562,18 @@ impl Api for Service {
                 .count(),
             peers: list.iter().map(|s| s.peers).sum(),
             state_encrypted: self.paths.state_key().exists(),
+            quarantine_held: self
+                .quarantine
+                .list()
+                .iter()
+                .filter(|(_, _, r)| r.status == crate::quarantine::Status::Held)
+                .count() as u32,
+            scan_engines: self
+                .quarantine
+                .engine_ids()
+                .into_iter()
+                .map(String::from)
+                .collect(),
             latency_ms: {
                 // Weighted by the number of peers of each torrent.
                 let (sum, n) = list
@@ -560,6 +629,45 @@ impl Api for Service {
         let st = self.state.clone();
         let _ = tokio::task::spawn_blocking(move || st.remove_torrent(&ih.0)).await;
         Ok(())
+    }
+
+    async fn quarantine(&self) -> ApiResult<Vec<crate::api::QuarantineItem>> {
+        use crate::quarantine::Status as Q;
+        Ok(self
+            .quarantine
+            .list()
+            .into_iter()
+            .map(|(id, name, r)| crate::api::QuarantineItem {
+                id: id.to_hex(),
+                name: crate::api::clean(&name),
+                status: match r.status {
+                    Q::Downloading => "downloading",
+                    Q::Scanning => "scanning",
+                    Q::Held => "held",
+                    Q::Kept => "kept",
+                    Q::Released => "released",
+                }
+                .into(),
+                destination: crate::api::clean(&r.final_dir.to_string_lossy()),
+                note: r.note.as_deref().map(crate::api::clean),
+                files: r
+                    .reports
+                    .iter()
+                    .map(crate::api::ScannedFile::from_report)
+                    .collect(),
+            })
+            .collect())
+    }
+
+    async fn quarantine_act(
+        &self,
+        id: &str,
+        action: crate::api::QuarantineAction,
+    ) -> ApiResult<()> {
+        self.quarantine
+            .act(parse_id(id)?, action)
+            .await
+            .map_err(ApiError::new)
     }
 
     async fn recheck(&self, id: &str) -> ApiResult<()> {

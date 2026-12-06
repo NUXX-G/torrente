@@ -86,4 +86,8 @@ pub struct FileReport {
     pub findings: Vec<Finding>,
     pub engines: Vec<EngineResult>,
     pub verdict: Verdict,
+    /// Analysed before the file was complete (a skipped file with some data): analysed
+    /// again once it completes.
+    #[serde(default)]
+    pub partial: bool,
 }
