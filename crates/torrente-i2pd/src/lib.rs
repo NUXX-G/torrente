@@ -98,8 +98,8 @@ impl RouterConfig {
         RouterConfig {
             data_dir,
             binary: None,
-            sam_port: 7656,
-            sam_udp_port: 7655,
+            sam_port: 17656,
+            sam_udp_port: 17655,
             // Generous by default: the network needs users to contribute, and good
             // participation improves our own tunnels.
             bandwidth_kbps: 2048,

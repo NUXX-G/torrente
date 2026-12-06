@@ -332,6 +332,9 @@ async fn read_body<R: AsyncBufRead + Unpin>(
             let mut budget = 1024;
             let size_line = read_limited_line(r, &mut budget).await?;
             let size_hex = size_line.split(';').next().unwrap_or("").trim();
+            if size_hex.is_empty() || size_hex.len() > 8 {
+                return Err(Error::Malformed("chunk size"));
+            }
             let size =
                 usize::from_str_radix(size_hex, 16).map_err(|_| Error::Malformed("chunk size"))?;
             if size == 0 {
@@ -340,14 +343,18 @@ async fn read_body<R: AsyncBufRead + Unpin>(
                 while !read_limited_line(r, &mut tb).await?.is_empty() {}
                 break;
             }
-            if body.len() + size > limits.max_body {
-                return Err(Error::TooLarge(limits.max_body));
-            }
             let start = body.len();
-            body.resize(start + size, 0);
+            let new_len = start
+                .checked_add(size)
+                .filter(|n| *n <= limits.max_body)
+                .ok_or(Error::TooLarge(limits.max_body))?;
+            body.resize(new_len, 0);
             r.read_exact(&mut body[start..]).await?;
             let mut crlf = [0u8; 2];
             r.read_exact(&mut crlf).await?;
+            if &crlf != b"\r\n" {
+                return Err(Error::Malformed("chunk terminator"));
+            }
         }
         return Ok(body);
     }

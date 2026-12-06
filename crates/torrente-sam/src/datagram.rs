@@ -146,7 +146,9 @@ impl DatagramSocket {
         let mut buf = vec![0u8; MAX_DATAGRAM + 2048];
         loop {
             let (n, from) = self.socket.recv_from(&mut buf).await?;
-            // Only the local bridge may feed us datagrams.
+            // Only the local bridge may feed us datagrams. (The bridge's source port is not
+            // specified by SAM, so only the address can be checked; payloads are untrusted
+            // input anyway and are parsed with strict limits.)
             if from.ip() != self.sam_udp.ip() {
                 continue;
             }

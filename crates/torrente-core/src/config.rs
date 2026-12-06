@@ -109,7 +109,8 @@ pub enum RouterKind {
 #[serde(default, deny_unknown_fields)]
 pub struct Router {
     pub kind: RouterKind,
-    /// Reuse a router already listening on the SAM port instead of failing.
+    /// Reuse a router already listening on the SAM port. Off by default: an existing
+    /// router is only used after the user accepts it (first-run wizard / settings).
     pub use_existing: bool,
     pub binary: Option<PathBuf>,
     pub sam_port: u16,
@@ -125,10 +126,12 @@ impl Default for Router {
     fn default() -> Self {
         Router {
             kind: RouterKind::Bundled,
-            use_existing: true,
+            use_existing: false,
             binary: None,
-            sam_port: 7656,
-            sam_udp_port: 7655,
+            // Dedicated ports for the bundled router, so it never collides with (or is
+            // confused with) another router on the standard 7656/7655.
+            sam_port: 17656,
+            sam_udp_port: 17655,
             bandwidth_kbps: 2048,
             share_percent: 80,
             upnp: false,
