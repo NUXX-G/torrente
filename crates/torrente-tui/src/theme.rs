@@ -117,7 +117,7 @@ impl Theme {
             .add_modifier(Modifier::BOLD)
     }
 
-    pub fn border(&self) -> symbols::border::Set {
+    pub fn border(&self) -> symbols::border::Set<'static> {
         if self.ascii {
             symbols::border::Set {
                 top_left: "+",

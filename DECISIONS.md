@@ -5,7 +5,7 @@ each section.
 
 ## General
 
-- **Rust 2021, MSRV 1.85, Cargo workspace.** One crate per responsibility as listed in SPEC §3.
+- **Rust 2021, MSRV 1.86, Cargo workspace.** One crate per responsibility as listed in SPEC §3.
   An extra small crate, `torrente-http`, holds a minimal HTTP/1.1 client and server shared by
   trackers (over I2P), RSS/search (over I2P), antimalware APIs (over Tor) and the remote control
   (over I2P). Discarded: `reqwest`/`hyper` clients, because they are built around DNS resolution
@@ -132,3 +132,27 @@ each section.
   and honest peers are not punished for a liar's pieces). Requests go only to peers advertising
   the size being fetched, and a size that makes no progress for 2 minutes is dropped (a lying
   peer cannot block the fetch forever).
+
+## Service, IPC and interface (phase 4)
+
+- **One process model**: `torrente` (no arguments) opens the interface; if a daemon is
+  running it attaches to it, otherwise the service runs inside the interface process and
+  stops when it quits (after asking). `torrente daemon` runs headless. Either way a local
+  IPC endpoint serves the CLI subcommands.
+- **IPC = Unix domain socket (0600, in a 0700 dir) / Windows named pipe** with
+  `reject_remote_clients`, plus a 256-bit random token in `daemon.json` (0600). Discarded: a
+  loopback TCP port (reachable by every local user and visible to port scans; also a leak
+  test would have to whitelist it). One JSON request per connection, size-limited.
+- **Text from the network is sanitised once in the API layer** (`api::clean`): control
+  characters (ANSI escape sequences, C1) and bidi overrides become U+FFFD before reaching
+  the terminal (CLI or TUI).
+- **ratatui 0.30 + crossterm 0.29** (MSRV → 1.86): ratatui 0.29 pulled `paste`
+  (unmaintained) and `lru` with two unsoundness advisories; 0.30 leaves `cargo audit` with
+  no warnings at all.
+- **`sys-locale`** (MIT/Apache, widely used) for the "auto" language: reads the OS locale on
+  Windows/macOS where `LANG` is not set.
+- **Translations in TOML files** (`crates/torrente-tui/i18n/{en,es}.toml`), embedded at
+  build time; a test checks both files have the same keys. English fallback per key.
+- **Screenshots are rendered by the interface itself** (`snapshot::to_svg`, off-screen
+  `TestBackend`), so README images are original by construction and reproducible.
+- **Paused torrents allocate nothing**; files are created/preallocated when data arrives.

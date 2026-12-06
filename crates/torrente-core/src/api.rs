@@ -20,6 +20,28 @@ impl ApiError {
 
 pub type ApiResult<T> = Result<T, ApiError>;
 
+/// Makes text from the network safe to print: control characters (terminal escape
+/// sequences, C1 controls) and bidirectional overrides (text spoofing) become U+FFFD.
+pub fn clean(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            let bidi = matches!(
+                c,
+                '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
+            );
+            if c.is_control() || bidi {
+                '\u{FFFD}'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+fn clean_path(p: &std::path::Path) -> PathBuf {
+    PathBuf::from(clean(&p.to_string_lossy()))
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
@@ -95,11 +117,11 @@ impl From<&TorrentSnapshot> for TorrentInfo {
             TorrentState::Paused => (State::Paused, None),
             TorrentState::Queued => (State::Queued, None),
             TorrentState::Blocked => (State::Blocked, None),
-            TorrentState::Error(e) => (State::Error, Some(e.clone())),
+            TorrentState::Error(e) => (State::Error, Some(clean(e))),
         };
         TorrentInfo {
             id: s.id.to_hex(),
-            name: s.name.clone(),
+            name: clean(&s.name),
             state,
             state_detail,
             size: s.wanted_size,
@@ -215,7 +237,7 @@ impl From<&TorrentDetail> for Detail {
                 .files
                 .iter()
                 .map(|f| FileInfo {
-                    path: f.path.clone(),
+                    path: clean_path(&f.path),
                     size: f.size,
                     done: f.done,
                     priority: f.priority.into(),
@@ -225,7 +247,7 @@ impl From<&TorrentDetail> for Detail {
                 .peers
                 .iter()
                 .map(|p| PeerInfo {
-                    addr: p.addr.chars().take(16).collect(),
+                    addr: clean(&p.addr.chars().take(16).collect::<String>()),
                     source: p.source.label().to_owned(),
                     outgoing: p.outgoing,
                     progress: p.progress,
@@ -242,8 +264,8 @@ impl From<&TorrentDetail> for Detail {
                 .trackers
                 .iter()
                 .map(|t| TrackerInfo {
-                    url: t.url.clone(),
-                    status: t.status.clone(),
+                    url: clean(&t.url),
+                    status: clean(&t.status),
                     seeders: t.seeders,
                     leechers: t.leechers,
                     peers: t.last_peers,
@@ -254,8 +276,8 @@ impl From<&TorrentDetail> for Detail {
             num_pieces: d.num_pieces,
             have: d.have.clone(),
             availability: d.availability.clone(),
-            comment: d.comment.clone(),
-            magnet: d.magnet.clone(),
+            comment: d.comment.as_deref().map(clean),
+            magnet: clean(&d.magnet),
             hash_fails: d.hash_fails,
             wasted: d.wasted,
         }
@@ -382,4 +404,18 @@ pub trait Api: Send + Sync {
     async fn move_in_queue(&self, id: &str, up: bool) -> ApiResult<()>;
     /// Stops the service (daemon) — announces "stopped" and saves the state.
     async fn shutdown(&self) -> ApiResult<()>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleans_terminal_escapes_and_bidi() {
+        assert_eq!(clean("ok name.mkv"), "ok name.mkv");
+        assert_eq!(clean("a\x1b]0;pwned\x07b"), "a\u{FFFD}]0;pwned\u{FFFD}b");
+        assert_eq!(clean("x\u{202E}gpj.exe"), "x\u{FFFD}gpj.exe");
+        assert_eq!(clean("c1\u{9b}31m"), "c1\u{FFFD}31m");
+        assert_eq!(clean("ñandú 日本"), "ñandú 日本");
+    }
 }
