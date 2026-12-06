@@ -180,18 +180,45 @@ pub async fn instream<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, path: &Path)
 /// Content beyond ClamAV's size limits is not analysed: that is UNKNOWN, never CLEAN
 /// (`Heuristics.Limits.Exceeded` with `--alert-exceeds-max`, or clamd's stream limit).
 pub fn parse_reply(r: &str) -> Verdict {
-    let body = r.split_once(": ").map(|(_, b)| b).unwrap_or(r);
-    if body.contains("Limits.Exceeded") || body.contains("size limit exceeded") {
-        Verdict::Unknown
-    } else if body == "OK" {
+    let r = r.trim();
+    // clamd's own stream-limit reply, matched exactly.
+    if r == "INSTREAM size limit exceeded. ERROR" {
+        return Verdict::Unknown;
+    }
+    // Only what follows the *last* separator is ClamAV's: the part before it may be a file
+    // path, which the torrent chose and could contain anything.
+    let body = r.rsplit_once(": ").map(|(_, b)| b).unwrap_or(r);
+    if body == "OK" {
         Verdict::Clean
     } else if let Some(sig) = body.strip_suffix(" FOUND") {
-        Verdict::Malicious(sig.chars().take(120).collect())
+        if sig.starts_with("Heuristics.Limits.Exceeded") {
+            Verdict::Unknown
+        } else {
+            Verdict::Malicious(sig.chars().take(120).collect())
+        }
     } else {
         Verdict::Error(format!(
             "ClamAV: {}",
             body.chars().take(120).collect::<String>()
         ))
+    }
+}
+
+/// clamscan output for one file: any real detection wins over "too big to analyse".
+fn parse_clamscan(stdout: &str) -> Verdict {
+    let mut unknown = false;
+    for line in stdout.lines().filter(|l| l.trim_end().ends_with(" FOUND")) {
+        match parse_reply(line) {
+            v @ Verdict::Malicious(_) => return v,
+            Verdict::Unknown => unknown = true,
+            _ => {}
+        }
+    }
+    if unknown {
+        Verdict::Unknown
+    } else {
+        // Exit code 1 means "virus found" even if we could not read the name.
+        Verdict::Malicious("ClamAV detection".into())
     }
 }
 
@@ -233,14 +260,7 @@ impl ScanEngine for ClamAv {
                     Ok(Err(e)) => Verdict::Error(format!("clamscan: {e}")),
                     Ok(Ok(o)) => match o.status.code() {
                         Some(0) => Verdict::Clean,
-                        Some(1) => {
-                            let text = String::from_utf8_lossy(&o.stdout);
-                            let line = text.lines().find(|l| l.ends_with(" FOUND")).unwrap_or("");
-                            match parse_reply(line) {
-                                v @ (Verdict::Malicious(_) | Verdict::Unknown) => v,
-                                _ => Verdict::Malicious("ClamAV detection".into()),
-                            }
-                        }
+                        Some(1) => parse_clamscan(&String::from_utf8_lossy(&o.stdout)),
                         _ => Verdict::Error(format!(
                             "clamscan: {}",
                             String::from_utf8_lossy(&o.stderr)
@@ -274,6 +294,30 @@ mod tests {
         );
         assert_eq!(
             parse_reply("/x/film.mkv: Heuristics.Limits.Exceeded.MaxFileSize FOUND"),
+            Verdict::Unknown
+        );
+        // A path chosen by the torrent cannot downgrade a detection.
+        assert_eq!(
+            parse_reply("/q/Limits.Exceeded size limit exceeded: Win.Trojan.X FOUND"),
+            Verdict::Malicious("Win.Trojan.X".into())
+        );
+        assert_eq!(
+            parse_reply("/q/a: b: Heuristics.Limits.Exceeded.MaxScanSize FOUND"),
+            Verdict::Unknown
+        );
+        assert_eq!(
+            parse_clamscan(
+                "/q/x: Heuristics.Limits.Exceeded.MaxFileSize FOUND
+/q/x: Win.Trojan.Y FOUND
+"
+            ),
+            Verdict::Malicious("Win.Trojan.Y".into())
+        );
+        assert_eq!(
+            parse_clamscan(
+                "/q/x: Heuristics.Limits.Exceeded.MaxFileSize FOUND
+"
+            ),
             Verdict::Unknown
         );
         assert!(matches!(
