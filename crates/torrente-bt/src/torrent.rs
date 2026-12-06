@@ -1735,6 +1735,10 @@ impl Actor {
             .map(|(i, _)| i)
             .collect();
         for i in due {
+            if self.udp_covers(i) {
+                self.trackers[i].status = "standby (UDP)".into();
+                continue;
+            }
             let ev = if self.trackers[i].started {
                 Event::None
             } else {
@@ -1742,6 +1746,25 @@ impl Actor {
             };
             self.announce_one(i, ev);
         }
+    }
+
+    /// Proposal 160: announce to one tracker over UDP *or* HTTP, not both. An HTTP tracker
+    /// whose host also has a working UDP URL stays on standby; it takes over when UDP fails.
+    fn udp_covers(&self, idx: usize) -> bool {
+        let t = &self.trackers[idx];
+        if !t.url.starts_with("http") || self.shared.udp_tracker().is_none() {
+            return false;
+        }
+        let host = |u: &str| {
+            url::Url::parse(u)
+                .ok()?
+                .host_str()
+                .map(str::to_ascii_lowercase)
+        };
+        let Some(h) = host(&t.url) else { return false };
+        self.trackers.iter().any(|u| {
+            u.url.starts_with("udp://") && u.failures == 0 && host(&u.url).as_deref() == Some(&h)
+        })
     }
 
     /// Periodic DHT lookup + announce (never for private torrents).

@@ -382,6 +382,9 @@ impl Service {
     }
 
     fn load_dht_nodes(&self) -> Vec<([u8; 32], u16)> {
+        if !self.keep_dht_nodes() {
+            return Vec::new();
+        }
         let Ok(Some(b)) = self.state.get(DHT_NODES_KEY) else {
             return Vec::new();
         };
@@ -396,7 +399,18 @@ impl Service {
             .collect()
     }
 
+    /// Whether DHT nodes may outlive the session. They partly reveal the swarms we were in,
+    /// and re-contacting the same nodes would link an ephemeral identity across sessions.
+    fn keep_dht_nodes(&self) -> bool {
+        let cfg = self.config();
+        cfg.privacy.keep_history && cfg.privacy.identity == IdentityMode::Persistent
+    }
+
     fn save_dht_nodes(&self) {
+        if !self.keep_dht_nodes() {
+            let _ = self.state.delete(DHT_NODES_KEY);
+            return;
+        }
         let Some(dht) = self.engine.dht() else { return };
         let mut b = Vec::new();
         for (hash, port) in dht.nodes().into_iter().take(MAX_SAVED_NODES) {
