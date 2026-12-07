@@ -56,36 +56,36 @@ has been checked for malware.
 
 ## Features
 
-- 🕶️ **I2P only.** Every peer connection, tracker announce and DHT message goes through the
+-  **I2P only.** Every peer connection, tracker announce and DHT message goes through the
   I2P router's SAM bridge. Non-`.i2p` trackers are ignored, IPv4/IPv6 peers are refused and
   no internet DNS lookup is ever made.
-- 🛑 **Kill switch, always on.** If the router or the SAM session drops, all traffic stops
+-  **Kill switch, always on.** If the router or the SAM session drops, all traffic stops
   at once and resumes only when the session is back. It cannot be turned off.
-- 🧳 **Batteries included.** The I2P router ships with Torrente. You can also use your own
+-  **Batteries included.** The I2P router ships with Torrente. You can also use your own
   i2pd or Java I2P.
-- 🧪 **Quarantine for downloads.** Finished files are checked before they reach your
+-  **Quarantine for downloads.** Finished files are checked before they reach your
   folder: file-type checks (executables in disguise, double extensions, mismatched content),
   ClamAV if installed, and optional online lookups that send **only file hashes**, over Tor.
   Torrente never opens or runs what it downloads.
-- 🧅 **Tunnel profiles.** *Maximum anonymity* (3 hops) is the default. *Balanced* and *Fast*
+-  **Tunnel profiles.** *Maximum anonymity* (3 hops) is the default. *Balanced* and *Fast*
   are available, and Torrente warns you about what you give up with them.
-- 👤 **Identity of your choice.** By default you get a new I2P address on every start, so
+-  **Identity of your choice.** By default you get a new I2P address on every start, so
   sessions cannot be linked. You can choose a persistent identity for long-term seeding.
-- 🔒 **Local privacy.** No logs by default. The local state (torrent list, identity, scan
+-  **Local privacy.** No logs by default. The local state (torrent list, identity, scan
   cache) can be encrypted with a password (Argon2id + XChaCha20-Poly1305).
-- ⚡ **Built for high latency.** Adaptive request pipelining and timeouts, rarest-first and
+-  **Built for high latency.** Adaptive request pipelining and timeouts, rarest-first and
   endgame, a long-lived SAM session, UDP announces and the I2P DHT, so it gets as much
   speed as the tunnels allow.
-- 🧲 **Complete client.** Magnet links, `.torrent` files, PEX, the I2P DHT, file priorities,
+-  **Complete client.** Magnet links, `.torrent` files, PEX, the I2P DHT, file priorities,
   sequential download, queue, ratio and seeding-time limits, per-torrent and global speed
   limits, and torrent creation.
-- 📰 **Automation.** `.i2p` RSS feeds with download rules, search of `.i2p` sources, and a
+-  **Automation.** `.i2p` RSS feeds with download rules, search of `.i2p` sources, and a
   scheduler for speed limits and pauses by day and time.
-- 📱 **Remote control over I2P** (off by default). Plain web pages with no JavaScript, served
+-  **Remote control over I2P** (off by default). Plain web pages with no JavaScript, served
   on their own I2P address and protected with a password.
-- 🖥️ **Terminal interface** in English and Spanish, with mouse support, vim keys and an
+-  **Terminal interface** in English and Spanish, with mouse support, vim keys and an
   ASCII mode, plus subcommands for scripts (`torrente add`, `list`, `status --json`…).
-- 🚫 **Zero telemetry.** Torrente never checks for updates on its own. `torrente update`
+-  **Zero telemetry.** Torrente never checks for updates on its own. `torrente update`
   runs only when you ask for it, goes over Tor and verifies a signature before replacing
   anything.
 
