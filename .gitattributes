@@ -2,3 +2,4 @@
 *.png binary
 *.gif binary
 *.torrent binary
+crates/torrente-core/tests/fixtures/** binary

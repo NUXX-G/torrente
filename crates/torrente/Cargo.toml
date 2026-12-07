@@ -18,6 +18,7 @@ torrente-core.workspace = true
 torrente-tui.workspace = true
 torrente-sam.workspace = true
 torrente-i2pd.workspace = true
+torrente-tor.workspace = true
 tokio.workspace = true
 clap.workspace = true
 anyhow.workspace = true
@@ -26,3 +27,6 @@ torrente-scan.workspace = true
 torrente-remote.workspace = true
 tracing-subscriber.workspace = true
 rpassword.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

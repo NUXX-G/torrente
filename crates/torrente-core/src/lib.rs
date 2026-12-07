@@ -16,6 +16,7 @@ pub mod search;
 pub mod service;
 pub mod state;
 pub mod torrents;
+pub mod update;
 pub mod web;
 
 pub use config::Config;

@@ -1,8 +1,8 @@
 //! Command-line subcommands (talk to a running instance over the local IPC channel).
 
-use std::net::SocketAddr;
+use std::sync::Arc;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use torrente_core::api::{clean, AddRequest, AddSource, Api, TorrentInfo};
 use torrente_core::{Config, Paths};
 
@@ -196,7 +196,7 @@ pub async fn command(api: &dyn Api, cmd: &Command) -> Result<()> {
         Command::Schedule { action, json } => schedule(api, action.as_ref(), *json).await?,
         Command::Daemon
         | Command::Doctor
-        | Command::Update
+        | Command::Update { .. }
         | Command::Scan { .. }
         | Command::Remote { .. }
         | Command::Setup
@@ -639,111 +639,6 @@ pub fn apikey(action: &ApikeyCmd) -> Result<()> {
     Ok(())
 }
 
-/// Basic diagnosis (extended in a later phase).
-pub async fn doctor(paths: &Paths, cfg: &Config, sam: Option<SocketAddr>) {
-    let ok = |b: bool| if b { "ok  " } else { "FAIL" };
-    println!("Torrente {} — diagnosis\n", env!("CARGO_PKG_VERSION"));
-    println!(
-        "[{}] configuration {}",
-        ok(cfg.validate().is_ok()),
-        paths.config_file().display()
-    );
-    println!("[info] data folder {}", paths.data_dir.display());
-    let running = match torrente_core::ipc::IpcClient::connect(paths) {
-        Ok(c) => c.status().await.ok(),
-        Err(_) => None,
-    };
-    match &running {
-        Some(s) => println!(
-            "[info] Torrente is running: router {:?}, kill switch {}",
-            s.router,
-            if s.kill_switch_engaged {
-                "BLOCKING"
-            } else {
-                "armed"
-            }
-        ),
-        None => println!("[info] Torrente is not running"),
-    }
-    let mut rc = torrente_i2pd::RouterConfig::new(paths.router_dir());
-    rc.binary = cfg.router.binary.clone();
-    rc.sam_port = cfg.router.sam_port;
-    let sam_cfg = match sam {
-        Some(a) => torrente_sam::SamConfig {
-            host: a.ip(),
-            tcp_port: a.port(),
-            ..torrente_sam::SamConfig::default()
-        },
-        None => rc.sam_config(),
-    };
-    if sam.is_none() {
-        match torrente_i2pd::find_binary(&rc) {
-            Ok(p) => println!("[ok  ] i2pd found: {}", p.display()),
-            Err(e) => println!("[FAIL] {e}"),
-        }
-    }
-    let up = torrente_i2pd::sam_available(&sam_cfg).await;
-    println!(
-        "[{}] SAM bridge on {}:{}",
-        if up {
-            "ok  "
-        } else if running.is_none() {
-            "info"
-        } else {
-            "FAIL"
-        },
-        sam_cfg.host,
-        sam_cfg.tcp_port
-    );
-    if !up && running.is_some() {
-        println!("\n{}", torrente_i2pd::sam_help(sam_cfg.tcp_port));
-    }
-    println!(
-        "[info] tunnels: {:?} ({} hops); identity: {:?}; logs: {}",
-        cfg.privacy.tunnel_profile,
-        cfg.privacy.tunnel_shape().0,
-        cfg.privacy.identity,
-        if cfg.privacy.logs { "on" } else { "off" }
-    );
-    let trackers = cfg.bittorrent.trackers.len();
-    println!("[ok  ] {trackers} I2P trackers configured, internet trackers are refused");
-    if cfg.scan.clamav {
-        match torrente_scan::clamav::ClamAv::detect().await {
-            Some(c) => println!("[ok  ] ClamAV: {:?}", c.access()),
-            None => println!(
-                "[warn] ClamAV not found: only file-type checks run on downloads.
-       {}",
-                torrente_scan::clamav::install_hint()
-            ),
-        }
-    } else {
-        println!("[info] ClamAV disabled in the configuration");
-    }
-    let online = scanning::online_services(cfg);
-    if online.is_empty() {
-        println!("[info] online hash lookups: none (enable with `torrente scan enable <service>`)");
-    } else {
-        for s in online {
-            let key = scanning::api_key(s).is_some();
-            println!(
-                "[{}] {} lookups {}{}",
-                if key { "ok  " } else { "FAIL" },
-                s.name(),
-                if cfg.scan.direct_connection {
-                    "DIRECT (your IP is visible)"
-                } else {
-                    "via Tor"
-                },
-                if key {
-                    ""
-                } else {
-                    ": no API key (torrente apikey set …)"
-                }
-            );
-        }
-    }
-}
-
 /// `torrente remote`: talks to the running instance, or edits the configuration.
 pub async fn remote(paths: &Paths, mut cfg: Config, action: Option<&RemoteCmd>) -> Result<()> {
     use torrente_core::api::RemoteChange;
@@ -869,11 +764,104 @@ pub async fn remote(paths: &Paths, mut cfg: Config, action: Option<&RemoteCmd>) 
     Ok(())
 }
 
-pub fn update() {
+/// `torrente update`: only when the user runs it; Tor (or the `.i2p` mirror), signature
+/// and checksum verified before anything is replaced.
+pub async fn update(
+    paths: &Paths,
+    cfg: &Config,
+    check_only: bool,
+    yes: bool,
+    force: bool,
+) -> Result<()> {
+    use torrente_core::update::{self, Check, Fetcher, Version};
+    if update::REPOSITORY.contains('<') {
+        bail!(
+            "this build has no release repository configured; update it the way you installed it"
+        );
+    }
+    let exe = std::env::current_exe().context("cannot find the running executable")?;
+    let exe = exe.canonicalize().unwrap_or(exe);
+    if !check_only && !force {
+        if let Some(m) = update::managed_by(&exe) {
+            bail!("Torrente was installed with {m}: update it that way (or pass --force)");
+        }
+    }
+    let web;
+    let fetcher: Box<dyn Fetcher> = match &cfg.update.i2p_mirror {
+        Some(mirror) => {
+            let sam = torrente_sam::SamConfig {
+                tcp_port: cfg.router.sam_port,
+                udp_port: cfg.router.sam_udp_port,
+                ..torrente_sam::SamConfig::default()
+            };
+            if !torrente_i2pd::sam_available(&sam).await {
+                bail!(
+                    "the update mirror is on I2P and no router answers on port {}: start                      Torrente first (or remove update.i2p_mirror to use Tor)",
+                    sam.tcp_port
+                );
+            }
+            let w = Arc::new(torrente_core::web::SamWeb::new());
+            w.enable(sam, torrente_core::service::tunnel_settings(cfg));
+            web = Some(w.clone());
+            Box::new(update::MirrorFetcher {
+                web: w,
+                base: mirror.clone(),
+            })
+        }
+        None => {
+            web = None;
+            Box::new(update::TorFetcher {
+                tor: torrente_tor::Tor::new(paths.tor_dir()),
+                repository: update::REPOSITORY.to_owned(),
+            })
+        }
+    };
+    let current = Version::current();
     println!(
-        "Manual update checks arrive in a later version. Updates are never automatic; \
-         when available, `torrente update` will download over Tor and verify a signature."
+        "Torrente {current}. Checking for updates via {}…",
+        fetcher.describe()
     );
+    println!("(This can take a minute: the connection is anonymous.)");
+    let result: Result<()> = async {
+        match update::check(fetcher.as_ref(), update::RELEASE_PUBLIC_KEY, current)
+            .await
+            .map_err(|e| anyhow!(e))?
+        {
+            Check::UpToDate(latest) => {
+                println!("Up to date (latest signed release: {latest}).");
+                Ok(())
+            }
+            Check::Available {
+                version,
+                asset,
+                sha256,
+            } => {
+                println!("Version {version} is available (signature verified).");
+                if check_only {
+                    println!("Run `torrente update` to install it.");
+                    return Ok(());
+                }
+                if !yes && !confirm(&format!("Download and install {version}?")) {
+                    println!("Nothing changed.");
+                    return Ok(());
+                }
+                println!("Downloading {asset}…");
+                let bytes = update::download(fetcher.as_ref(), &asset, &sha256)
+                    .await
+                    .map_err(|e| anyhow!(e))?;
+                println!("SHA-256 matches the signed list. Installing…");
+                update::replace_executable(&exe, &bytes)
+                    .with_context(|| format!("replacing {}", exe.display()))?;
+                println!("Updated to {version}. Restart Torrente (if it is running) to use it.");
+                Ok(())
+            }
+        }
+    }
+    .await;
+    if let Some(w) = web {
+        w.disable().await;
+    }
+    result
 }
 
 #[cfg(test)]

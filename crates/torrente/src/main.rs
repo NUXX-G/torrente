@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod cli;
+mod doctor;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -122,8 +123,19 @@ pub enum Command {
     Setup,
     /// Diagnose the installation and the I2P connection.
     Doctor,
-    /// Check for a new version (manual; never automatic).
-    Update,
+    /// Check for a new version and install it (never automatic). Downloads over Tor (or the
+    /// configured .i2p mirror) and verifies the minisign signature and SHA-256 first.
+    Update {
+        /// Only tell whether a new version exists.
+        #[arg(long)]
+        check: bool,
+        /// Do not ask before installing.
+        #[arg(long, short)]
+        yes: bool,
+        /// Replace the binary even if a package manager installed it.
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -394,6 +406,10 @@ async fn wait_for_signal() {
 }
 
 async fn run(cli: Cli) -> Result<()> {
+    // The executable a previous `torrente update` moved aside (Windows).
+    if let Ok(exe) = std::env::current_exe() {
+        torrente_core::update::cleanup(&exe);
+    }
     match &cli.command {
         None => {
             let (paths, mut cfg) = load()?;
@@ -447,10 +463,16 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
         Some(Command::Doctor) => {
-            let (paths, cfg) = load()?;
-            cli::doctor(&paths, &cfg, cli.sam).await;
+            let paths = Paths::discover().context("cannot determine the user directories")?;
+            let loaded = Config::load_or_create(&paths.config_file()).map_err(|e| e.to_string());
+            if !doctor::run(&paths, loaded, cli.sam).await {
+                std::process::exit(1);
+            }
         }
-        Some(Command::Update) => cli::update(),
+        Some(Command::Update { check, yes, force }) => {
+            let (paths, cfg) = load()?;
+            cli::update(&paths, &cfg, *check, *yes, *force).await?;
+        }
         Some(Command::Scan { action }) => {
             let (paths, cfg) = load()?;
             cli::scan(&paths, cfg, action).await?;

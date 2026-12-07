@@ -117,7 +117,8 @@ pub enum ServiceError {
     Other(String),
 }
 
-fn tunnel_settings(cfg: &Config) -> TunnelSettings {
+/// Tunnel lengths and counts for the configured profile.
+pub fn tunnel_settings(cfg: &Config) -> TunnelSettings {
     let (hops, quantity) = cfg.privacy.tunnel_shape();
     TunnelSettings {
         inbound_length: hops,

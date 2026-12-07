@@ -29,6 +29,7 @@ torrente-http.workspace = true
 feed-rs.workspace = true
 regex.workspace = true
 chrono.workspace = true
+minisign-verify.workspace = true
 torrente-scan.workspace = true
 torrente-tor.workspace = true
 keyring.workspace = true

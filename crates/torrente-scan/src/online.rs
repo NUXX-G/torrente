@@ -83,6 +83,15 @@ const LIMITS: Limits = Limits {
 
 /// One HTTPS request through `conn` (certificate checked against the Mozilla roots).
 pub async fn https(conn: &dyn Connector, req: &Request) -> Result<Response, String> {
+    https_with(conn, req, LIMITS).await
+}
+
+/// [`https`] with other size and time limits (large downloads such as updates).
+pub async fn https_with(
+    conn: &dyn Connector,
+    req: &Request,
+    limits: Limits,
+) -> Result<Response, String> {
     let t = Target::parse(&req.url).map_err(|e| e.to_string())?;
     if t.scheme != "https" {
         return Err("only https is allowed".into());
@@ -97,7 +106,7 @@ pub async fn https(conn: &dyn Connector, req: &Request) -> Result<Response, Stri
         .connect(name, stream)
         .await
         .map_err(|e| format!("TLS: {e}"))?;
-    torrente_http::send(tls, req, LIMITS)
+    torrente_http::send(tls, req, limits)
         .await
         .map_err(|e| e.to_string())
 }
