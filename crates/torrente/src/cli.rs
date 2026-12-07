@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
-use torrente_core::api::{clean, AddRequest, AddSource, Api, TorrentInfo};
+use torrente_core::api::{clean, AddRequest, AddSource, Api, State, TorrentInfo};
 use torrente_core::{Config, Paths};
 
 use crate::{ApikeyCmd, Command, QuarantineCmd, RemoteCmd, RssCmd, ScanCmd, ScheduleCmd};
@@ -103,7 +103,10 @@ pub async fn command(api: &dyn Api, cmd: &Command) -> Result<()> {
                     println!(
                         "{:<10} {:<12} {:>6.1}% {:>10} {:>12} {:>12} {:>6}  {}",
                         &t.id[..8],
-                        format!("{:?}", t.state).to_lowercase(),
+                        match t.state {
+                            State::FetchingMetadata => "metadata".to_owned(),
+                            s => format!("{s:?}").to_lowercase(),
+                        },
                         t.progress * 100.0,
                         human(t.size),
                         rate(t.down_rate),

@@ -45,7 +45,7 @@ chmod +x "$WORK/torrente"
 echo "== Images"
 docker build -q -t "$P-app" - >/dev/null <<EOF
 FROM $IMAGE
-RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends tcpdump libdbus-1-3 >/dev/null \
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends tcpdump libdbus-1-3 procps >/dev/null \
  && rm -rf /var/lib/apt/lists/*
 EOF
 
