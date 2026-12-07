@@ -199,12 +199,19 @@ impl Quarantine {
         Some(match r.status {
             Status::Downloading => "pending".into(),
             Status::Scanning => "scanning".into(),
-            _ => r
+            // Never blank for a decided torrent: a hold with no report (nothing could be
+            // analysed) shows as an error, a release with none as unknown.
+            status => r
                 .reports
                 .iter()
                 .map(|f| &f.verdict)
-                .max_by_key(|v| v.severity())?
-                .label()
+                .max_by_key(|v| v.severity())
+                .map(|v| v.label())
+                .unwrap_or(if status == Status::Released {
+                    "unknown"
+                } else {
+                    "error"
+                })
                 .into(),
         })
     }
