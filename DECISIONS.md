@@ -295,3 +295,37 @@ each section.
   the newest compiler.
 - macOS is cross-checked locally with zig as C compiler (`scripts/check-macos.sh`); the full
   build/test on macOS runs in CI.
+
+## RSS, search and scheduler (phase 9)
+
+- **Separate I2P destination for RSS and search** (`web::SamWeb`): a transient STREAM
+  session, never persistent, distinct from the BitTorrent destination, so feed and search
+  sites cannot link what you look for to the swarms you are in. Created on first use, torn
+  down by the kill switch and on shutdown. Requests carry only Host/Connection/
+  Accept-Encoding (no User-Agent, cookies or referrer). Redirects are followed only within
+  `.i2p` (max 3); https URLs are spoken as plain HTTP inside the end-to-end encrypted I2P
+  stream (as for trackers).
+- **Postman search uses its RSS feed, filtered locally.** Checked live over I2P: the HTML
+  site sits behind an anti-load "Proceed" interstitial (a form with a token) meant for
+  people, and the feed (`/?view=RSS`, RSS 0.92 with BitTorrent enclosures) rejects unknown
+  parameters ("Blocked Request"). Scraping or automating past the interstitial was rejected:
+  it works against the site's own load protection and would break whenever the page changes.
+  Consequence: postman search covers its latest uploads (10 items at the time). Bonus for
+  privacy: the query never leaves the machine. Other sources are plugins (`SearchSource`);
+  kind `rss` searches any `.i2p` feed the same way.
+- Feed parsing: `feed-rs` (RSS 0.9x/1.0/2.0, Atom; quick-xml, no DTD/entity fetching).
+  Discarded: hand-written parser (formats vary a lot) and `rss` + `atom_syndication` (two
+  crates for what one does). Only magnet links and `.i2p` http(s) links are kept from items.
+- RSS rules: words (all must appear, case-insensitive) or a regex (`regex` crate: linear
+  time, size limits). First check of a feed only learns its items; afterwards new matching
+  items are added (max 20 per check) and go through quarantine like any download. Seen ids
+  are kept as 128-bit hashes, on disk only with `keep_history`. Interval ≥ 10 min with
+  ±25 % jitter so checks do not form a fixed pattern.
+- Scheduler: local time (`chrono` with `clock`), first matching rule wins, overnight windows
+  belong to the day they start. It remembers which torrents it paused (state key) and only
+  resumes those, never one held or kept in quarantine. The user's own limits are restored
+  when no rule applies.
+- `AddSource::Link`: the service resolves magnets and fetches `.torrent` files over I2P
+  (max 10 MiB), so the TUI/CLI never touch the network themselves.
+- Network work in the TUI (search, adding a link) runs in background tasks; the screen keeps
+  refreshing.
