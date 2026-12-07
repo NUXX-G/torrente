@@ -280,6 +280,8 @@ struct Inner {
     key: PrivateKey,
     version: String,
     primary: bool,
+    /// Our address on the control connection: the interface that reaches the router.
+    local_ip: std::net::IpAddr,
     cmd_tx: mpsc::Sender<ControlCmd>,
     state: watch::Receiver<SessionState>,
 }
@@ -368,6 +370,7 @@ impl Session {
             id.clone()
         };
 
+        let local_ip = conn.get_ref().local_addr()?.ip();
         let (cmd_tx, cmd_rx) = mpsc::channel(16);
         let (state_tx, state_rx) = watch::channel(SessionState::Ready);
         tokio::spawn(control_task(conn, cmd_rx, state_tx));
@@ -380,6 +383,7 @@ impl Session {
                 key,
                 version,
                 primary,
+                local_ip,
                 cmd_tx,
                 state: state_rx,
             }),
@@ -388,6 +392,11 @@ impl Session {
 
     pub fn config(&self) -> &SamConfig {
         &self.inner.cfg
+    }
+
+    /// Local address of the control connection (127.0.0.1 for a router on this computer).
+    pub fn local_ip(&self) -> std::net::IpAddr {
+        self.inner.local_ip
     }
 
     /// Our public destination.

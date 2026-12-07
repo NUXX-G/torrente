@@ -83,7 +83,9 @@ impl Session {
             ));
         }
         let cfg = self.config();
-        let socket = UdpSocket::bind(SocketAddr::new(cfg.host, 0)).await?;
+        // On the interface that reaches the router (loopback for a local one), never on all
+        // interfaces; replies are only accepted from the router's address (see `recv`).
+        let socket = UdpSocket::bind(SocketAddr::new(self.local_ip(), 0)).await?;
         let local = socket.local_addr()?;
         let id = format!(
             "{}-{}{}",

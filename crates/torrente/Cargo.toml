@@ -30,3 +30,7 @@ rpassword.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[features]
+# Static release builds (musl): see torrente-core.
+vendored = ["torrente-core/vendored"]
