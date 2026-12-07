@@ -5,13 +5,13 @@ each section.
 
 ## General
 
-- **Rust 2021, MSRV 1.92 (was 1.86; raised for arti, phase 8), Cargo workspace.** One crate per responsibility as listed in SPEC §3.
+- **Rust 2021, MSRV 1.92 (was 1.86; raised for arti, phase 8), Cargo workspace.** One crate per responsibility (networking, BitTorrent, scanning, Tor, core service, interface, CLI).
   An extra small crate, `torrente-http`, holds a minimal HTTP/1.1 client and server shared by
   trackers (over I2P), RSS/search (over I2P), antimalware APIs (over Tor) and the remote control
   (over I2P). Discarded: `reqwest`/`hyper` clients, because they are built around DNS resolution
   and TCP connectors; we need HTTP over arbitrary streams (SAM, Tor) and want to guarantee that
   no code path can ever open a direct socket or resolve a name.
-- **Runtime: tokio** (SPEC). **Config: TOML** with `serde(deny_unknown_fields)` so a typo in a
+- **Runtime: tokio**. **Config: TOML** with `serde(deny_unknown_fields)` so a typo in a
   privacy option is an error instead of being silently ignored.
 - **Crate versions.** Chosen lines are widely used and stable: `rand 0.9`, RustCrypto `0.10`
   digests (`sha1`, `sha2`, `md-5`), `chacha20poly1305 0.10`, `argon2 0.5`, `redb 2`,
@@ -27,10 +27,10 @@ each section.
   they are unmaintained or experimental, lack PRIMARY/subsessions, or pull in sync I/O.
   The protocol is line based and small; implementing it gives control over timeouts, limits
   (16 KiB max line) and input validation (no command injection through names/options).
-- **Documentation consulted** (SPEC §20): SAM v3, BitTorrent over I2P and Proposal 160, from
+- **Documentation consulted**: SAM v3, BitTorrent over I2P and Proposal 160, from
   i2p.net (geti2p.net redirects there). Summary in `docs/i2p-protocol-notes.md`.
 - **`i2cp.leaseSetEncType=4,0`.** The SAM page recommends `4` (or `6,4`), the BitTorrent page
-  recommends `4,0` for compatibility with older trackers. SPEC asks for `4,0`; kept.
+  recommends `4,0` for compatibility with older trackers. The project uses `4,0`.
 - **`inbound/outbound.lengthVariance=0`** so the hop count can never randomly drop below the
   chosen profile.
 - **PRIMARY falls back to MASTER** (`i2pd` and routers before 0.9.47 use that name).
@@ -64,7 +64,7 @@ each section.
 
 ## Trackers
 
-- SPEC lists `http://tracker2.postman.i2p/announce` and `http://opentracker.dg2.i2p/a`.
+- The initial default list had `http://tracker2.postman.i2p/announce` and `http://opentracker.dg2.i2p/a`.
   Checked against the i2psnark source (`SnarkManager.java`, DEFAULT_TRACKERS, master,
   2026-12-06): Postman's announce path is **`/announce.php`**, and dg2 is listed as
   `http://w7tpbzncbcocrqtwwm3nezhnnsw4ozadvi2hmvzdhrqzfxfum7wa.b32.i2p/a` (website
@@ -77,7 +77,7 @@ each section.
 
 | URL | Result |
 |-----|--------|
-| `http://tracker2.postman.i2p/announce` (URL in SPEC) | **HTTP 404** — wrong path |
+| `http://tracker2.postman.i2p/announce` (initial URL) | **HTTP 404** — wrong path |
 | `http://tracker2.postman.i2p/announce.php` | Alive. Answers "Torrent not registered with this tracker": Postman only tracks torrents uploaded to its site (moderated). Kept as default because most I2P content is there. |
 | `http://opentracker.dg2.i2p/a` | Alive, open tracker (interval 1620 s). |
 | `udp://opentracker.dg2.i2p:6969/` | i2pd 3.0.0 accepts DATAGRAM2/DATAGRAM3/RAW subsessions, but the announce timed out (3 tries, 105 s). Not yet known whether the tracker, the router or subsession routing (three subsessions on one port) is at fault; investigated in phase 5. Until then the HTTP announce to the same host is used as well. |

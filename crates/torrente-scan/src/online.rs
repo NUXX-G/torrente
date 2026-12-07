@@ -1,6 +1,6 @@
 //! Online hash lookups (VirusTotal, MalwareBazaar, Hybrid Analysis, MetaDefender).
 //!
-//! Rules (SPEC §8):
+//! Rules:
 //! - only the SHA-256 leaves the machine; there is no code path that uploads a file;
 //! - connections go through a [`Connector`]: Tor by default, direct only when the user chose
 //!   it (with a warning in the interface). A failed connection is an ERROR verdict, never a

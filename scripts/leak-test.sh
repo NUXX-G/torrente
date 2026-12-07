@@ -1,5 +1,5 @@
 #!/bin/sh
-# Leak test (SPEC §18): proves that Torrente sends nothing outside the I2P router's SAM bridge.
+# Leak test: proves that Torrente sends nothing outside the I2P router's SAM bridge.
 #
 # Torrente runs in a container of its own on an *internal* Docker network whose only other
 # host is an i2pd container (i2pd itself has a second network to reach the I2P network).

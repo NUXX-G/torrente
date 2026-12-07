@@ -29,8 +29,14 @@ cargo audit
 cargo deny check
 ```
 
-- Tests against a real router: see "How to test locally" in `PROGRESS.md` (i2pd in Docker,
-  `TORRENTE_LIVE_SAM=127.0.0.1:7656`).
+- Tests against a real router: start i2pd in Docker and point the live tests at its SAM bridge:
+
+  ```sh
+  docker run -d --name torrente-i2pd-test -p 127.0.0.1:7656:7656 -p 127.0.0.1:7655:7655/udp \
+    purplei2p/i2pd --sam.enabled=true --sam.address=0.0.0.0
+  TORRENTE_LIVE_SAM=127.0.0.1:7656 cargo test --workspace -- --nocapture
+  ```
+
 - Linux in Docker: `sh scripts/test-linux.sh`. macOS cross-check: `sh scripts/check-macos.sh`.
 - Leak test (no packet outside the SAM bridge): `sh scripts/leak-test.sh`.
 - Fuzzing: `cd fuzz && cargo +nightly fuzz run <target>`.

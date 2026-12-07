@@ -1,4 +1,4 @@
-//! Quarantine (SPEC §8).
+//! Quarantine.
 //!
 //! New torrents download into `<quarantine>/<info hash>/`. Each file is hashed and analysed
 //! as soon as it completes (file-type checks, then local engines, then online engines); when

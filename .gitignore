@@ -5,7 +5,6 @@
 /fuzz/artifacts
 # Local test material, never committed
 /torrentsPruebas
-/speecs.md
 /dist
 *.log
 /.tools

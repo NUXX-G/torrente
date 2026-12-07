@@ -1,4 +1,4 @@
-//! `torrente update` (SPEC §16): never automatic, only when the user runs it.
+//! `torrente update`: never automatic, only when the user runs it.
 //!
 //! A release publishes `SHA256SUMS` (one line per binary) and `SHA256SUMS.minisig`, a minisign
 //! signature whose *trusted comment* is `torrente <version>`. The update:
@@ -254,7 +254,7 @@ pub fn managed_by(exe: &Path) -> Option<&'static str> {
         ("/linuxbrew/", "Homebrew (brew upgrade torrente)"),
         ("/scoop/", "Scoop (scoop update torrente)"),
         ("/winget/", "winget (winget upgrade torrente)"),
-        ("/.cargo/bin/", "cargo (cargo install torrente)"),
+        ("/.cargo/bin/", "cargo (run the same cargo install command again)"),
         ("/usr/bin/", "your system package manager"),
         ("/nix/store/", "Nix"),
     ]

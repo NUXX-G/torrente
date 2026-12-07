@@ -80,7 +80,7 @@ pub fn online_services(cfg: &Config) -> Vec<Service> {
         .collect()
 }
 
-/// What the user must read before enabling `s` (SPEC §8: what is sent and to whom).
+/// What the user must read before enabling `s` (what is sent and to whom).
 pub fn disclosure(s: Service, direct: bool) -> String {
     let route = if direct {
         "directly from your connection: the service sees your IP address and which file you have"

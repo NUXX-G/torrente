@@ -181,6 +181,25 @@ fn exe_name() -> &'static str {
         "i2pd"
     }
 }
+/// Folders of the running executable: as launched and, when that is a link (Homebrew's
+/// `bin/`, winget's `Links`), the folder of the real file.
+fn exe_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            dirs.push(dir.to_path_buf());
+        }
+        if let Some(dir) = std::fs::canonicalize(&exe)
+            .ok()
+            .and_then(|real| real.parent().map(Path::to_path_buf))
+        {
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+    }
+    dirs
+}
 
 /// Looks for the i2pd executable: configured path, next to the torrente binary,
 /// `<data_dir>/bin`, then `PATH`.
@@ -191,13 +210,12 @@ pub fn find_binary(cfg: &RouterConfig) -> Result<PathBuf> {
         }
     }
     let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join(exe_name()));
-            candidates.push(dir.join("i2pd").join(exe_name()));
-            // Homebrew/Linux packages: ../libexec/torrente/i2pd
-            candidates.push(dir.join("../libexec/torrente").join(exe_name()));
-        }
+    for dir in exe_dirs() {
+        candidates.push(dir.join(exe_name()));
+        candidates.push(dir.join("i2pd").join(exe_name()));
+        // Install scripts and Homebrew: ../libexec/torrente; .deb, .rpm, AUR: ../lib/torrente
+        candidates.push(dir.join("../libexec/torrente").join(exe_name()));
+        candidates.push(dir.join("../lib/torrente").join(exe_name()));
     }
     candidates.push(cfg.data_dir.join("bin").join(exe_name()));
     if let Some(path) = std::env::var_os("PATH") {
@@ -219,6 +237,7 @@ pub fn find_certificates(binary: &Path, cfg: &RouterConfig) -> Option<PathBuf> {
         candidates.push(dir.join("certificates"));
         candidates.push(dir.join("../share/i2pd/certificates"));
         candidates.push(dir.join("../libexec/torrente/certificates"));
+        candidates.push(dir.join("../lib/torrente/certificates"));
     }
     candidates.push(cfg.data_dir.join("certificates"));
     candidates.push(PathBuf::from("/usr/share/i2pd/certificates"));

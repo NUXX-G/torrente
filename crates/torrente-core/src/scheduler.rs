@@ -1,4 +1,4 @@
-//! Time-based speed limits and pause/resume (SPEC §11).
+//! Time-based speed limits and pause/resume.
 //!
 //! Rules use local time. A rule whose end is earlier than its start runs overnight
 //! (22:00–06:00): the part after midnight belongs to the day the rule started. Equal start

@@ -1,4 +1,4 @@
-//! First-start assistant (SPEC §16): language, how Torrente protects privacy, the I2P router,
+//! First-start assistant: language, how Torrente protects privacy, the I2P router,
 //! the download folder and the tunnel profile. It runs before the service starts and saves
 //! nothing if the user quits.
 

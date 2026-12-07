@@ -1,4 +1,4 @@
-//! Configuration (TOML). Every default is the "maximum privacy" choice (SPEC §14).
+//! Configuration (TOML). Every default is the "maximum privacy" choice.
 
 use std::path::{Path, PathBuf};
 
@@ -139,7 +139,7 @@ impl Default for Router {
     }
 }
 
-/// Tunnel profiles (SPEC §4).
+/// Tunnel profiles.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum TunnelProfile {
@@ -545,7 +545,7 @@ impl Config {
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
         self.validate()?;
         let text = toml::to_string_pretty(self).map_err(|e| ConfigError::Invalid(e.to_string()))?;
-        let header = "# Torrente configuration. See SPEC.md / README for every option.\n\
+        let header = "# Torrente configuration. See the README for every option.\n\
                       # Defaults are the maximum-privacy choices.\n\n";
         write_private(path, format!("{header}{text}").as_bytes()).map_err(ConfigError::Write)
     }
