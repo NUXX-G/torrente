@@ -254,7 +254,7 @@ pub fn managed_by(exe: &Path) -> Option<&'static str> {
         ("/linuxbrew/", "Homebrew (brew upgrade torrente)"),
         ("/scoop/", "Scoop (scoop update torrente)"),
         ("/winget/", "winget (winget upgrade torrente)"),
-        ("/.cargo/bin/", "cargo (run the same cargo install command again)"),
+        ("/.cargo/bin/", "cargo (run cargo install again)"),
         ("/usr/bin/", "your system package manager"),
         ("/nix/store/", "Nix"),
     ]
