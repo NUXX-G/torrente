@@ -156,9 +156,11 @@ pub fn decode_pex(payload: &[u8]) -> Option<(Vec<PeerAddr>, Vec<[u8; 32]>)> {
     let hashes = |k: &str| -> Vec<[u8; 32]> {
         match v.get(k).and_then(Value::as_bytes) {
             Some(b) if b.len() % 32 == 0 => b
-                .chunks_exact(32)
+                .as_chunks::<32>()
+                .0
+                .iter()
                 .take(MAX_PEX_PEERS)
-                .map(|c| c.try_into().expect("32"))
+                .copied()
                 .filter(|h| *h != [0u8; 32])
                 .collect(),
             _ => Vec::new(),

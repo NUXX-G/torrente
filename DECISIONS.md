@@ -286,3 +286,12 @@ each section.
 - **Disclosure gate**: an online engine runs only if `enabled` **and** `disclosure_accepted`
   (the user saw what is sent and to whom). Keys live in the OS keyring (`keyring` crate,
   service `torrente`); a missing key is an ERROR verdict that says how to add one.
+
+## Toolchain (2026-12)
+
+- Development and CI use the latest stable Rust (1.100 at the time); the **MSRV stays 1.92**
+  (arti's requirement): newer compilers bring new lints, which are fixed as they appear
+  (e.g. `as_chunks` for fixed-size chunks), but users and distributions are not forced onto
+  the newest compiler.
+- macOS is cross-checked locally with zig as C compiler (`scripts/check-macos.sh`); the full
+  build/test on macOS runs in CI.

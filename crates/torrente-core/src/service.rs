@@ -420,7 +420,9 @@ impl Service {
         let Ok(Some(b)) = self.state.get(DHT_NODES_KEY) else {
             return Vec::new();
         };
-        b.chunks_exact(34)
+        b.as_chunks::<34>()
+            .0
+            .iter()
             .take(MAX_SAVED_NODES)
             .map(|c| {
                 (

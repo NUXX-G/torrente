@@ -126,7 +126,9 @@ pub fn decode_nodes(b: &[u8]) -> Vec<([u8; 20], [u8; 32], u16)> {
     if !b.len().is_multiple_of(COMPACT_NODE) {
         return Vec::new();
     }
-    b.chunks_exact(COMPACT_NODE)
+    b.as_chunks::<COMPACT_NODE>()
+        .0
+        .iter()
         .take(K * 2)
         .map(|c| {
             (

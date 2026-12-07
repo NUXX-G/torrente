@@ -75,10 +75,12 @@ pub fn parse_announce(body: &[u8]) -> Option<AnnounceResponse> {
     let mut peers = Vec::new();
     for h in body
         .get(12..)?
-        .chunks_exact(32)
+        .as_chunks::<32>()
+        .0
+        .iter()
         .take(crate::tracker::MAX_PEERS_PER_RESPONSE)
     {
-        let hash: [u8; 32] = h.try_into().ok()?;
+        let hash: [u8; 32] = *h;
         if hash == [0u8; 32] {
             break; // end marker
         }

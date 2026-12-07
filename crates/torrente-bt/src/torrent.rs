@@ -1640,7 +1640,7 @@ impl Actor {
                 (*k, r)
             })
             .collect();
-        cands.sort_by(|a, b| b.1.cmp(&a.1));
+        cands.sort_by_key(|c| std::cmp::Reverse(c.1));
         let mut unchoke: HashSet<[u8; 32]> = cands
             .iter()
             .take(UPLOAD_SLOTS - 1)

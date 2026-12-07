@@ -167,10 +167,7 @@ impl Metainfo {
         if pieces_raw.is_empty() || pieces_raw.len() % 20 != 0 {
             return Err(MetainfoError::Field("pieces"));
         }
-        let pieces: Vec<[u8; 20]> = pieces_raw
-            .chunks_exact(20)
-            .map(|c| c.try_into().expect("chunk of 20"))
-            .collect();
+        let pieces: Vec<[u8; 20]> = pieces_raw.as_chunks::<20>().0.to_vec();
 
         let mut files = Vec::new();
         let mut offset: u64 = 0;

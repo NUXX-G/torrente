@@ -59,11 +59,7 @@ impl Magnet {
                         trackers.push(v)
                     }
                 }
-                "x.pe" => {
-                    if peers.len() < 64 {
-                        peers.push(v)
-                    }
-                }
+                "x.pe" if peers.len() < 64 => peers.push(v),
                 _ => {}
             }
         }

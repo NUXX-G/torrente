@@ -147,8 +147,7 @@ pub fn parse_announce_response(body: &[u8]) -> Result<AnnounceResponse, TrackerE
             // A length that is not a multiple of 32 is an IPv4 compact list (6 bytes per
             // peer) from a misconfigured tracker: ignore it entirely.
             if b.len() % 32 == 0 {
-                for h in b.chunks_exact(32).take(MAX_PEERS_PER_RESPONSE) {
-                    let hash: [u8; 32] = h.try_into().expect("32 bytes");
+                for &hash in b.as_chunks::<32>().0.iter().take(MAX_PEERS_PER_RESPONSE) {
                     if hash != [0u8; 32] {
                         peers.push(PeerAddr::Hash(hash));
                     }
