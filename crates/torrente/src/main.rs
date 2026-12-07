@@ -6,7 +6,7 @@ mod cli;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use torrente_core::api::Api;
 use torrente_core::crypto::{prepare_state, CryptoError, PasswordPrompt};
@@ -118,6 +118,8 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<RemoteCmd>,
     },
+    /// Run the first-start assistant again (router, download folder, tunnel profile).
+    Setup,
     /// Diagnose the installation and the I2P connection.
     Doctor,
     /// Check for a new version (manual; never automatic).
@@ -349,6 +351,34 @@ async fn start_service(
     Ok((svc, server))
 }
 
+/// The first-start assistant; saves the configuration when the user finishes it.
+async fn setup(paths: &Paths, cfg: Config) -> Result<Option<Config>> {
+    let mut rc = torrente_i2pd::RouterConfig::new(paths.router_dir());
+    rc.binary = cfg.router.binary.clone();
+    let probe: torrente_tui::wizard::Probe = Arc::new(move || {
+        let rc = rc.clone();
+        Box::pin(async move {
+            let existing = torrente_sam::SamConfig {
+                tcp_port: torrente_tui::wizard::STANDARD_SAM_PORT,
+                ..torrente_sam::SamConfig::default()
+            };
+            torrente_tui::wizard::RouterProbe {
+                bundled: torrente_i2pd::find_binary(&rc).map_err(|e| e.to_string()),
+                existing: torrente_i2pd::sam_available(&existing).await,
+            }
+        })
+    });
+    let opts = torrente_tui::TuiOptions::from_config(&cfg, true);
+    let Some(new) = torrente_tui::wizard::run(cfg, &opts, probe).await? else {
+        eprintln!("Setup cancelled: nothing was saved.");
+        return Ok(None);
+    };
+    new.validate()?;
+    new.save(&paths.config_file())
+        .with_context(|| format!("saving {}", paths.config_file().display()))?;
+    Ok(Some(new))
+}
+
 async fn wait_for_signal() {
     #[cfg(unix)]
     {
@@ -366,7 +396,7 @@ async fn wait_for_signal() {
 async fn run(cli: Cli) -> Result<()> {
     match &cli.command {
         None => {
-            let (paths, cfg) = load()?;
+            let (paths, mut cfg) = load()?;
             init_logs(&paths, &cfg);
             // Attach to a running daemon, or run the service inside this process.
             if let Ok(client) = IpcClient::connect(&paths) {
@@ -374,6 +404,12 @@ async fn run(cli: Cli) -> Result<()> {
                     let opts = torrente_tui::TuiOptions::from_config(&cfg, false);
                     torrente_tui::run(Arc::new(client), opts).await?;
                     return Ok(());
+                }
+            }
+            if !cfg.general.first_run_done {
+                match setup(&paths, cfg).await? {
+                    Some(c) => cfg = c,
+                    None => return Ok(()),
                 }
             }
             let (svc, server) = start_service(&cli, &paths, &cfg).await?;
@@ -396,6 +432,19 @@ async fn run(cli: Cli) -> Result<()> {
             eprintln!("Stopping Torrente…");
             svc.shutdown().await.ok();
             drop(server);
+        }
+        Some(Command::Setup) => {
+            let (paths, cfg) = load()?;
+            let running = match IpcClient::connect(&paths) {
+                Ok(c) => c.status().await.is_ok(),
+                Err(_) => false,
+            };
+            if running {
+                bail!("Torrente is running: stop it first, then run `torrente setup`");
+            }
+            if setup(&paths, cfg).await?.is_some() {
+                println!("Saved. Start Torrente with `torrente`.");
+            }
         }
         Some(Command::Doctor) => {
             let (paths, cfg) = load()?;

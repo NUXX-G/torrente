@@ -199,6 +199,7 @@ pub async fn command(api: &dyn Api, cmd: &Command) -> Result<()> {
         | Command::Update
         | Command::Scan { .. }
         | Command::Remote { .. }
+        | Command::Setup
         | Command::Apikey { .. } => unreachable!(),
     }
     Ok(())

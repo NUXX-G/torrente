@@ -9,6 +9,7 @@ pub mod snapshot;
 pub mod theme;
 pub mod ui;
 mod ui_auto;
+pub mod wizard;
 
 use std::io;
 use std::sync::Arc;
