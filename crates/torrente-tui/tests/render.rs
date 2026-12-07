@@ -164,6 +164,75 @@ impl Api for Fake {
     async fn shutdown(&self) -> ApiResult<()> {
         Ok(())
     }
+    async fn search(&self, query: &str) -> ApiResult<SearchOutcome> {
+        Ok(SearchOutcome {
+            results: vec![SearchResult {
+                source: "Postman".into(),
+                title: format!("Sample {query} release"),
+                category: Some("Software".into()),
+                size: Some(700 << 20),
+                link: "http://tracker.example.i2p/d?id=1".into(),
+                page: None,
+                published: Some(1_800_000_000),
+            }],
+            errors: vec![("Other".into(), "unreachable".into())],
+        })
+    }
+    async fn rss(&self) -> ApiResult<Vec<FeedStatus>> {
+        let item = |t: &str, downloaded: bool| FeedEntry {
+            item: FeedItem {
+                id: t.into(),
+                title: t.into(),
+                category: None,
+                torrent: Some("http://feeds.example.i2p/x.torrent".into()),
+                page: None,
+                size: Some(1 << 30),
+                published: None,
+            },
+            downloaded,
+        };
+        Ok(vec![FeedStatus {
+            feed: RssFeed {
+                url: "http://feeds.example.i2p/rss".into(),
+                enabled: true,
+                interval_minutes: 30,
+                rules: vec![RssRule {
+                    include: "sample".into(),
+                    ..RssRule::default()
+                }],
+            },
+            checked_secs_ago: Some(120),
+            next_check_secs: Some(1500),
+            error: None,
+            items: vec![item("Sample episode 2", true), item("Other thing", false)],
+        }])
+    }
+    async fn schedule(&self) -> ApiResult<ScheduleStatus> {
+        Ok(ScheduleStatus {
+            config: Scheduler {
+                enabled: true,
+                rules: vec![
+                    ScheduleRule {
+                        days: vec![1, 2, 3, 4, 5],
+                        start: "08:00".into(),
+                        end: "18:00".into(),
+                        action: ScheduleAction::Limit,
+                        download_kbps: 200,
+                        upload_kbps: 50,
+                    },
+                    ScheduleRule {
+                        days: vec![],
+                        start: "02:00".into(),
+                        end: "06:00".into(),
+                        action: ScheduleAction::Pause,
+                        download_kbps: 0,
+                        upload_kbps: 0,
+                    },
+                ],
+            },
+            active: Some(0),
+        })
+    }
     async fn quarantine(&self) -> ApiResult<Vec<QuarantineItem>> {
         let file = |path: &str, verdict: &str, detail: Option<&str>| ScannedFile {
             path: path.into(),
@@ -211,8 +280,15 @@ async fn renders_everything_at_many_sizes() {
             opts.ascii = ascii;
             opts.vim = true;
             let mut app = new_app(Arc::new(Fake), &opts);
-            app.screen = Screen::Quarantine;
-            app.refresh().await;
+            for screen in [Screen::Quarantine, Screen::Rss, Screen::Scheduler] {
+                app.screen = screen;
+                app.refresh().await;
+            }
+            app.search.input = "a very long query ".repeat(10);
+            app.search.results =
+                std::iter::repeat_n(Fake.search("x").await.unwrap().results[0].clone(), 50)
+                    .collect();
+            app.search.done = true;
             for screen in Screen::ALL {
                 app.screen = screen;
                 for tab in Tab::ALL {
@@ -239,6 +315,15 @@ async fn renders_everything_at_many_sizes() {
                         Modal::QDelete {
                             id: "x".into(),
                             name: "y".into(),
+                        },
+                        Modal::RssAdd {
+                            url: "http://x.i2p/rss".into(),
+                            include: "words".into(),
+                            field: 1,
+                            error: Some("bad".into()),
+                        },
+                        Modal::RssRemove {
+                            url: "http://x.i2p/rss".into(),
                         },
                     ] {
                         app.modal = modal;
@@ -310,4 +395,57 @@ async fn quarantine_screen_shows_verdicts() {
     let text = snapshot::to_text(&snapshot::render(&mut app, 130, 34));
     assert!(text.contains("Release from quarantine"), "{text}");
     assert!(text.contains("yes, I understand"));
+}
+
+fn key(c: crossterm::event::KeyCode) -> crossterm::event::Event {
+    crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
+        c,
+        crossterm::event::KeyModifiers::NONE,
+    ))
+}
+
+#[tokio::test]
+async fn search_rss_and_schedule_screens() {
+    use crossterm::event::KeyCode;
+    let mut opts = TuiOptions::from_config(&Config::default(), true);
+    opts.language = Language::En;
+    let mut app = new_app(Arc::new(Fake), &opts);
+    app.refresh().await;
+
+    // F2 opens the search with the cursor in the box; typing goes there, not to shortcuts.
+    app.handle(key(KeyCode::F(2))).await;
+    assert_eq!(app.screen, Screen::Search);
+    for c in "debian q".chars() {
+        app.handle(key(KeyCode::Char(c))).await;
+    }
+    assert_eq!(app.search.input, "debian q");
+    app.handle(key(KeyCode::Enter)).await;
+    for _ in 0..50 {
+        app.refresh().await;
+        if app.search.done {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let text = snapshot::to_text(&snapshot::render(&mut app, 120, 30));
+    println!("{text}");
+    assert!(text.contains("Sample debian q release"), "{text}");
+    assert!(text.contains("Other: unreachable"));
+
+    app.handle(key(KeyCode::F(3))).await;
+    app.refresh().await;
+    let text = snapshot::to_text(&snapshot::render(&mut app, 120, 30));
+    println!("{text}");
+    assert!(text.contains("http://feeds.example.i2p/rss"), "{text}");
+    assert!(text.contains("Sample episode 2"));
+    assert!(text.contains("“sample”"));
+
+    app.handle(key(KeyCode::F(5))).await;
+    app.refresh().await;
+    let text = snapshot::to_text(&snapshot::render(&mut app, 120, 30));
+    println!("{text}");
+    assert!(text.contains("08:00–18:00"), "{text}");
+    assert!(text.contains("Mon,Tue,Wed,Thu,Fri"));
+    assert!(text.contains("← now"));
+    assert!(text.contains("pause everything"));
 }

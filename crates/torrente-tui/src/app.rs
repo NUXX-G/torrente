@@ -15,6 +15,7 @@ use torrente_core::api::{
 };
 use torrente_core::config::{IdentityMode, TunnelProfile};
 
+use crate::auto::{RssState, ScheduleState, SearchState, Task};
 use crate::i18n::I18n;
 use crate::theme::Theme;
 
@@ -114,6 +115,17 @@ pub enum Modal {
         id: String,
         name: String,
     },
+    /// New RSS feed: address and (optional) words to download automatically.
+    RssAdd {
+        url: String,
+        include: String,
+        /// 0 = address, 1 = words.
+        field: u8,
+        error: Option<String>,
+    },
+    RssRemove {
+        url: String,
+    },
 }
 
 /// What the event loop must do after an input.
@@ -157,6 +169,10 @@ pub struct App {
     pub owns_service: bool,
     pub quarantine: Vec<QuarantineItem>,
     pub q_sel: usize,
+    pub search: SearchState,
+    pub rss: RssState,
+    pub schedule: ScheduleState,
+    pub tasks: Vec<Task>,
 }
 
 impl App {
@@ -178,6 +194,10 @@ impl App {
             history: VecDeque::with_capacity(HISTORY),
             quarantine: Vec::new(),
             q_sel: 0,
+            search: SearchState::default(),
+            rss: RssState::default(),
+            schedule: ScheduleState::default(),
+            tasks: Vec::new(),
             message: None,
             connected: true,
             hits: Hits::default(),
@@ -217,6 +237,7 @@ impl App {
 
     /// Fetches status, list and the selected torrent's detail.
     pub async fn refresh(&mut self) {
+        self.poll_tasks().await;
         match self.api.status().await {
             Ok(s) => {
                 if self.history.len() == HISTORY {
@@ -249,6 +270,27 @@ impl App {
             if let Ok(q) = self.api.quarantine().await {
                 self.quarantine = q;
                 self.q_sel = self.q_sel.min(self.quarantine.len().saturating_sub(1));
+            }
+        }
+        if self.screen == Screen::Rss {
+            if let Ok(f) = self.api.rss().await {
+                self.rss.feeds = f;
+                self.rss.feed = self.rss.feed.min(self.rss.feeds.len().saturating_sub(1));
+                let items = self
+                    .rss
+                    .feeds
+                    .get(self.rss.feed)
+                    .map_or(0, |f| f.items.len());
+                self.rss.item = self.rss.item.min(items.saturating_sub(1));
+            }
+        }
+        if self.screen == Screen::Scheduler {
+            if let Ok(st) = self.api.schedule().await {
+                self.schedule.sel = self
+                    .schedule
+                    .sel
+                    .min(st.config.rules.len().saturating_sub(1));
+                self.schedule.status = Some(st);
             }
         }
         let id = self.current().map(|t| t.id.clone());
@@ -388,6 +430,20 @@ impl App {
                 }
                 return Action::Refresh;
             }
+            Modal::RssAdd {
+                url,
+                include,
+                field,
+                ..
+            } => return self.key_rss_add(k, url, include, field).await,
+            Modal::RssRemove { url } => {
+                self.modal = Modal::None;
+                if matches!(k.code, KeyCode::Char('y' | 'Y' | 's' | 'S')) {
+                    let r = self.api.rss_remove_feed(&url).await;
+                    self.report(r.map(|_| "rss.removed"));
+                }
+                return Action::Refresh;
+            }
             Modal::Quit => {
                 return match k.code {
                     KeyCode::Char('y' | 'Y' | 's' | 'S') | KeyCode::Enter => Action::Quit,
@@ -398,6 +454,9 @@ impl App {
                 }
             }
             Modal::None => {}
+        }
+        if self.screen == Screen::Search && self.search.editing {
+            return self.key_search_input(k);
         }
         let shift = k.modifiers.contains(KeyModifiers::SHIFT);
         match k.code {
@@ -415,6 +474,9 @@ impl App {
             }
             KeyCode::F(n @ 1..=6) => {
                 self.screen = Screen::ALL[(n - 1) as usize];
+                if self.screen == Screen::Search && self.search.input.is_empty() {
+                    self.search.editing = true;
+                }
                 Action::Refresh
             }
             KeyCode::Char('T') => {
@@ -463,6 +525,9 @@ impl App {
                 Action::None
             }
             _ if self.screen == Screen::Quarantine => self.key_quarantine(k).await,
+            _ if self.screen == Screen::Search => self.key_search(k).await,
+            _ if self.screen == Screen::Rss => self.key_rss(k).await,
+            _ if self.screen == Screen::Scheduler => self.key_schedule(k).await,
             _ if self.screen != Screen::Torrents => Action::None,
             KeyCode::Up if shift && self.tab == Tab::Files => {
                 self.file_sel = self.file_sel.saturating_sub(1);
@@ -631,7 +696,7 @@ impl App {
         }
     }
 
-    fn report(&mut self, r: torrente_core::api::ApiResult<&str>) {
+    pub(crate) fn report(&mut self, r: torrente_core::api::ApiResult<&str>) {
         match r {
             Ok(key) => {
                 let m = self.t(key).to_owned();

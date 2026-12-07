@@ -265,4 +265,47 @@ Content-Length: {}
         assert_eq!(s.len(), 1);
         assert_eq!(s[0].name(), "Postman");
     }
+
+    /// `TORRENTE_LIVE_SAM=127.0.0.1:7656 cargo test -p torrente-core --lib -- --ignored
+    /// live_postman --nocapture`: the real postman feed over I2P, parsed and searched.
+    #[tokio::test]
+    #[ignore]
+    async fn live_postman() {
+        let addr: std::net::SocketAddr =
+            std::env::var("TORRENTE_LIVE_SAM").unwrap().parse().unwrap();
+        let web = Arc::new(crate::web::SamWeb::new());
+        web.enable(
+            torrente_sam::SamConfig {
+                host: addr.ip(),
+                tcp_port: addr.port(),
+                ..torrente_sam::SamConfig::default()
+            },
+            torrente_sam::TunnelSettings {
+                inbound_length: 1,
+                outbound_length: 1,
+                inbound_quantity: 2,
+                outbound_quantity: 2,
+            },
+        );
+        let srcs = sources(&Search::default());
+        // An empty-ish query matches everything: every item of the feed.
+        let out = search_all(web.clone(), srcs, " ").await;
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        assert!(!out.results.is_empty());
+        for r in &out.results {
+            assert!(crate::feed::allowed_link(&r.link), "{}", r.link);
+            assert!(!r.title.is_empty());
+        }
+        eprintln!(
+            "{} results; first has size {:?}, category {:?}, link on {}",
+            out.results.len(),
+            out.results[0].size,
+            out.results[0].category,
+            url::Url::parse(&out.results[0].link)
+                .unwrap()
+                .host_str()
+                .unwrap()
+        );
+        web.disable().await;
+    }
 }

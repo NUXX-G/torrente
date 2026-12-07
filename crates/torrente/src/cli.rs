@@ -3,10 +3,10 @@
 use std::net::SocketAddr;
 
 use anyhow::{anyhow, bail, Result};
-use torrente_core::api::{AddRequest, AddSource, Api, TorrentInfo};
+use torrente_core::api::{clean, AddRequest, AddSource, Api, TorrentInfo};
 use torrente_core::{Config, Paths};
 
-use crate::{ApikeyCmd, Command, QuarantineCmd, ScanCmd};
+use crate::{ApikeyCmd, Command, QuarantineCmd, RssCmd, ScanCmd, ScheduleCmd};
 use torrente_core::api::{QuarantineAction, QuarantineItem};
 use torrente_core::scanning;
 use torrente_scan::online::Service;
@@ -68,6 +68,9 @@ pub async fn command(api: &dyn Api, cmd: &Command) -> Result<()> {
             for s in sources {
                 let source = if s.starts_with("magnet:") {
                     AddSource::Magnet(s.clone())
+                } else if s.starts_with("http://") || s.starts_with("https://") {
+                    // Fetched by the service over I2P; internet addresses are refused there.
+                    AddSource::Link(s.clone())
                 } else {
                     let bytes = std::fs::read(s).map_err(|e| anyhow!("{s}: {e}"))?;
                     AddSource::Torrent(bytes)
@@ -183,12 +186,269 @@ pub async fn command(api: &dyn Api, cmd: &Command) -> Result<()> {
             println!("Torrente stopped.");
         }
         Command::Quarantine { action, json } => quarantine(api, action.as_ref(), *json).await?,
+        Command::Search {
+            query,
+            add,
+            dir,
+            json,
+        } => search(api, &query.join(" "), *add, dir.as_deref(), *json).await?,
+        Command::Rss { action, json } => rss(api, action.as_ref(), *json).await?,
+        Command::Schedule { action, json } => schedule(api, action.as_ref(), *json).await?,
         Command::Daemon
         | Command::Doctor
         | Command::Update
         | Command::Scan { .. }
         | Command::Apikey { .. } => unreachable!(),
     }
+    Ok(())
+}
+
+async fn search(
+    api: &dyn Api,
+    query: &str,
+    add: Option<usize>,
+    dir: Option<&std::path::Path>,
+    json: bool,
+) -> Result<()> {
+    let out = api.search(query).await?;
+    for (source, e) in &out.errors {
+        eprintln!("{}: {}", clean(source), clean(e));
+    }
+    if let Some(n) = add {
+        let r = n
+            .checked_sub(1)
+            .and_then(|i| out.results.get(i))
+            .ok_or_else(|| anyhow!("there is no result number {n}"))?;
+        let id = api
+            .add(AddRequest {
+                source: AddSource::Link(r.link.clone()),
+                save_dir: dir.map(|d| std::path::absolute(d).unwrap_or(d.into())),
+                paused: false,
+                sequential: None,
+            })
+            .await?;
+        println!("added {id}: {}", clean(&r.title));
+        return Ok(());
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+    if out.results.is_empty() {
+        println!("No results.");
+    }
+    for (i, r) in out.results.iter().enumerate() {
+        let size = r.size.map(human).unwrap_or_else(|| "?".into());
+        println!(
+            "{:>3}. {}  [{}] {}  ({})",
+            i + 1,
+            clean(&r.title),
+            clean(r.category.as_deref().unwrap_or("-")),
+            size,
+            clean(&r.source)
+        );
+    }
+    if !out.results.is_empty() {
+        println!("\nAdd one with: torrente search {query} --add N");
+    }
+    Ok(())
+}
+
+async fn rss(api: &dyn Api, action: Option<&RssCmd>, json: bool) -> Result<()> {
+    use torrente_core::api::{RssFeed, RssRule};
+    let feeds = api.rss().await?;
+    let find = |url: &str| -> Result<RssFeed> {
+        feeds
+            .iter()
+            .find(|f| f.feed.url == url)
+            .map(|f| f.feed.clone())
+            .ok_or_else(|| anyhow!("no feed {url}"))
+    };
+    match action {
+        None if json => println!("{}", serde_json::to_string_pretty(&feeds)?),
+        None => {
+            if feeds.is_empty() {
+                println!("No feeds. Add one with: torrente rss add http://<site>.i2p/rss --include \"words\"");
+            }
+            for f in &feeds {
+                let state = if f.feed.enabled { "" } else { " (disabled)" };
+                println!(
+                    "{}{state}  every {} min",
+                    f.feed.url, f.feed.interval_minutes
+                );
+                for r in &f.feed.rules {
+                    let kind = if r.regex { "regex" } else { "words" };
+                    println!(
+                        "  rule: include {kind} {:?}  exclude {:?}{}",
+                        r.include,
+                        r.exclude,
+                        r.download_dir
+                            .as_ref()
+                            .map(|d| format!("  → {}", d.display()))
+                            .unwrap_or_default()
+                    );
+                }
+                match (&f.error, f.checked_secs_ago) {
+                    (Some(e), _) => println!("  error: {}", clean(e)),
+                    (None, Some(s)) => println!("  checked {s} s ago, {} items", f.items.len()),
+                    (None, None) => println!("  not checked yet"),
+                }
+                for e in f.items.iter().take(10) {
+                    let mark = if e.downloaded { "↓" } else { " " };
+                    println!("   {mark} {}", clean(&e.item.title));
+                }
+            }
+        }
+        Some(RssCmd::Add {
+            url,
+            include,
+            exclude,
+            regex,
+            dir,
+            sequential,
+            interval,
+        }) => {
+            let rules = match include {
+                Some(i) => vec![RssRule {
+                    name: i.clone(),
+                    include: i.clone(),
+                    exclude: exclude.clone(),
+                    regex: *regex,
+                    download_dir: dir
+                        .as_ref()
+                        .map(|d| std::path::absolute(d).unwrap_or(d.clone())),
+                    sequential: *sequential,
+                }],
+                None => Vec::new(),
+            };
+            api.rss_set_feed(RssFeed {
+                url: url.clone(),
+                enabled: true,
+                interval_minutes: *interval,
+                rules,
+            })
+            .await?;
+            println!(
+                "Feed saved; it is checked now. Only items published from now on are downloaded."
+            );
+        }
+        Some(RssCmd::Remove { url }) => {
+            api.rss_remove_feed(url).await?;
+            println!("Feed removed.");
+        }
+        Some(RssCmd::Check { url }) => {
+            api.rss_check(url.clone()).await?;
+            println!("Checking; see the result with `torrente rss`.");
+        }
+        Some(RssCmd::Disable { url }) | Some(RssCmd::Enable { url }) => {
+            let mut f = find(url)?;
+            f.enabled = matches!(action, Some(RssCmd::Enable { .. }));
+            api.rss_set_feed(f).await?;
+            println!("Done.");
+        }
+    }
+    Ok(())
+}
+
+/// "1-5", "6,7", "1,3-4" → days 1..=7.
+fn parse_days(s: &str) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (a, b) = part.split_once('-').unwrap_or((part, part));
+        let (a, b): (u8, u8) = (a.trim().parse()?, b.trim().parse()?);
+        if !(1..=7).contains(&a) || !(1..=7).contains(&b) || a > b {
+            bail!("days go from 1 (Monday) to 7 (Sunday): {part:?}");
+        }
+        out.extend(a..=b);
+    }
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
+}
+
+async fn schedule(api: &dyn Api, action: Option<&ScheduleCmd>, json: bool) -> Result<()> {
+    use torrente_core::api::{ScheduleAction, ScheduleRule};
+    let st = api.schedule().await?;
+    let mut cfg = st.config.clone();
+    match action {
+        None if json => println!("{}", serde_json::to_string_pretty(&st)?),
+        None => {
+            println!("Schedule {}", if cfg.enabled { "on" } else { "off" });
+            if cfg.rules.is_empty() {
+                println!("No rules. Example: torrente schedule add 01:00 08:00 --down 0 --up 0");
+            }
+            const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+            for (i, r) in cfg.rules.iter().enumerate() {
+                let days = if r.days.is_empty() {
+                    "every day".to_owned()
+                } else {
+                    r.days
+                        .iter()
+                        .filter_map(|d| DAYS.get(usize::from(*d).wrapping_sub(1)))
+                        .copied()
+                        .collect::<Vec<_>>()
+                        .join(",")
+                };
+                let what = match r.action {
+                    ScheduleAction::Pause => "pause everything".to_owned(),
+                    ScheduleAction::Limit => {
+                        let k = |v: u32| {
+                            if v == 0 {
+                                "∞".to_owned()
+                            } else {
+                                format!("{v}")
+                            }
+                        };
+                        format!("limit ↓{} ↑{} KiB/s", k(r.download_kbps), k(r.upload_kbps))
+                    }
+                };
+                let now = if st.active == Some(i) {
+                    "  ← now"
+                } else {
+                    ""
+                };
+                println!("{:>3}. {}–{} {days}: {what}{now}", i + 1, r.start, r.end);
+            }
+            return Ok(());
+        }
+        Some(ScheduleCmd::On) => cfg.enabled = true,
+        Some(ScheduleCmd::Off) => cfg.enabled = false,
+        Some(ScheduleCmd::Add {
+            start,
+            end,
+            days,
+            pause,
+            down,
+            up,
+        }) => {
+            cfg.rules.push(ScheduleRule {
+                days: days
+                    .as_deref()
+                    .map(parse_days)
+                    .transpose()?
+                    .unwrap_or_default(),
+                start: start.clone(),
+                end: end.clone(),
+                action: if *pause {
+                    ScheduleAction::Pause
+                } else {
+                    ScheduleAction::Limit
+                },
+                download_kbps: *down,
+                upload_kbps: *up,
+            });
+            cfg.enabled = true;
+        }
+        Some(ScheduleCmd::Remove { number }) => {
+            if *number == 0 || *number > cfg.rules.len() {
+                bail!("there is no rule number {number}");
+            }
+            cfg.rules.remove(number - 1);
+        }
+        Some(ScheduleCmd::Clear) => cfg.rules.clear(),
+    }
+    api.set_schedule(cfg).await?;
+    println!("Schedule saved.");
     Ok(())
 }
 
@@ -493,6 +753,15 @@ pub fn update() {
 mod tests {
     use super::*;
     use torrente_core::api::State;
+
+    #[test]
+    fn schedule_days() {
+        assert_eq!(parse_days("1-5").unwrap(), vec![1, 2, 3, 4, 5]);
+        assert_eq!(parse_days("7,6, 6").unwrap(), vec![6, 7]);
+        assert!(parse_days("0").is_err());
+        assert!(parse_days("5-2").is_err());
+        assert!(parse_days("mon").is_err());
+    }
 
     fn t(id: &str, name: &str) -> TorrentInfo {
         TorrentInfo {

@@ -31,7 +31,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Screen::Torrents => torrents_screen(f, app, rows[1]),
         Screen::Settings => settings_screen(f, app, rows[1]),
         Screen::Quarantine => quarantine_screen(f, app, rows[1]),
-        other => placeholder(f, app, rows[1], other),
+        Screen::Search => crate::ui_auto::search_screen(f, app, rows[1]),
+        Screen::Rss => crate::ui_auto::rss_screen(f, app, rows[1]),
+        Screen::Scheduler => crate::ui_auto::schedule_screen(f, app, rows[1]),
     }
     status_bar(f, app, rows[2]);
     message_line(f, app, rows[3]);
@@ -45,6 +47,13 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Modal::Regenerate => regenerate_dialog(f, app),
         Modal::QRelease { name, .. } => quarantine_dialog(f, app, &name, true),
         Modal::QDelete { name, .. } => quarantine_dialog(f, app, &name, false),
+        Modal::RssAdd {
+            url,
+            include,
+            field,
+            error,
+        } => crate::ui_auto::rss_add_dialog(f, app, &url, &include, field, error.as_deref()),
+        Modal::RssRemove { url } => crate::ui_auto::rss_remove_dialog(f, app, &url),
     }
 }
 
@@ -388,7 +397,7 @@ fn regenerate_dialog(f: &mut Frame, app: &App) {
     );
 }
 
-fn block<'a>(app: &App, title: &'a str) -> Block<'a> {
+pub(crate) fn block<'a>(app: &App, title: &'a str) -> Block<'a> {
     Block::default()
         .borders(Borders::ALL)
         .border_set(app.theme.border())
@@ -978,6 +987,15 @@ fn status_bar(f: &mut Frame, app: &App, area: Rect) {
                 spans.push(sep.clone());
             }
 
+            if let Some(sched) = &st.schedule {
+                spans.push(Span::styled(
+                    format!("{}: ", app.t("status.schedule")),
+                    t.style(t.dim),
+                ));
+                spans.push(Span::styled(sched.clone(), t.style(t.warn)));
+                spans.push(sep.clone());
+            }
+
             let pk = format!("profile.{}", st.tunnel_profile);
             spans.push(Span::styled(
                 format!("{}: ", app.t("status.profile")),
@@ -1069,7 +1087,12 @@ fn message_line(f: &mut Frame, app: &App, area: Rect) {
         Some((m, true)) => (m.to_owned(), app.theme.style(app.theme.err)),
         Some((m, false)) => (m.to_owned(), app.theme.style(app.theme.ok)),
         None => (
-            app.t("hint.keys").to_owned(),
+            app.t(if app.screen == Screen::Torrents {
+                "hint.keys"
+            } else {
+                "hint.other"
+            })
+            .to_owned(),
             app.theme.style(app.theme.dim),
         ),
     };
@@ -1079,15 +1102,7 @@ fn message_line(f: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-fn placeholder(f: &mut Frame, app: &App, area: Rect, s: Screen) {
-    let p = Paragraph::new(app.t("screen.coming"))
-        .alignment(Alignment::Center)
-        .style(app.theme.style(app.theme.dim))
-        .block(block(app, app.t(s.key())));
-    f.render_widget(p, area);
-}
-
-fn centered(area: Rect, w: u16, h: u16) -> Rect {
+pub(crate) fn centered(area: Rect, w: u16, h: u16) -> Rect {
     let w = w.min(area.width.saturating_sub(2));
     let h = h.min(area.height.saturating_sub(2));
     Rect::new(
@@ -1112,6 +1127,10 @@ fn help(f: &mut Frame, app: &App) {
         "help.queue",
         "help.announce",
         "help.screens",
+        "help.quarantine",
+        "help.search",
+        "help.rss",
+        "help.schedule",
         "help.profile",
         "help.theme",
         "help.mouse",

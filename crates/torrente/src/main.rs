@@ -32,7 +32,7 @@ pub struct Cli {
 pub enum Command {
     /// Run without interface (keeps the router and downloads going).
     Daemon,
-    /// Add magnet links or .torrent files.
+    /// Add magnet links, .torrent files or .torrent addresses on .i2p.
     Add {
         #[arg(required = true)]
         sources: Vec<String>,
@@ -86,6 +86,33 @@ pub enum Command {
         #[command(subcommand)]
         action: ApikeyCmd,
     },
+    /// Search the configured .i2p sources (postman's feed by default).
+    Search {
+        #[arg(required = true)]
+        query: Vec<String>,
+        /// Add result number N (as listed) instead of printing the results.
+        #[arg(long)]
+        add: Option<usize>,
+        /// Folder for the downloaded data (with --add).
+        #[arg(long, short)]
+        dir: Option<std::path::PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// RSS feeds (.i2p only) and their download rules.
+    Rss {
+        #[command(subcommand)]
+        action: Option<RssCmd>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Time-based speed limits and pauses.
+    Schedule {
+        #[command(subcommand)]
+        action: Option<ScheduleCmd>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Diagnose the installation and the I2P connection.
     Doctor,
     /// Check for a new version (manual; never automatic).
@@ -105,6 +132,68 @@ pub enum QuarantineCmd {
     Keep { target: String },
     /// Remove the torrent and delete its files.
     Delete { target: String },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum RssCmd {
+    /// Add a feed (or replace the one with this address) with one download rule.
+    Add {
+        url: String,
+        /// Download items whose title contains these words (all of them). Empty = none
+        /// downloaded automatically: the feed is only shown.
+        #[arg(long)]
+        include: Option<String>,
+        /// Skip items whose title contains these words.
+        #[arg(long, default_value = "")]
+        exclude: String,
+        /// --include and --exclude are regular expressions.
+        #[arg(long)]
+        regex: bool,
+        #[arg(long, short)]
+        dir: Option<std::path::PathBuf>,
+        #[arg(long)]
+        sequential: bool,
+        /// Minutes between checks (at least 10; a random ±25 % is added).
+        #[arg(long, default_value_t = 30)]
+        interval: u32,
+    },
+    /// Remove a feed.
+    Remove { url: String },
+    /// Check one feed, or all of them, now.
+    Check { url: Option<String> },
+    /// Stop checking a feed.
+    Disable { url: String },
+    /// Check a feed again.
+    Enable { url: String },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ScheduleCmd {
+    /// Turn the schedule on.
+    On,
+    /// Turn the schedule off (normal limits, paused torrents resumed).
+    Off,
+    /// Add a rule. Times are local, HH:MM; an end before the start runs overnight.
+    Add {
+        start: String,
+        end: String,
+        /// Days: 1 (Monday) … 7 (Sunday), e.g. "1-5" or "6,7". Default: every day.
+        #[arg(long)]
+        days: Option<String>,
+        /// Pause everything instead of limiting.
+        #[arg(long)]
+        pause: bool,
+        /// Download limit in KiB/s (0 = unlimited).
+        #[arg(long, default_value_t = 0)]
+        down: u32,
+        /// Upload limit in KiB/s (0 = unlimited).
+        #[arg(long, default_value_t = 0)]
+        up: u32,
+    },
+    /// Remove rule number N (as listed).
+    Remove { number: usize },
+    /// Remove every rule.
+    Clear,
 }
 
 #[derive(Subcommand, Debug)]

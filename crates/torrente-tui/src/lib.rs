@@ -2,11 +2,13 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+mod auto;
 pub mod fmt;
 pub mod i18n;
 pub mod snapshot;
 pub mod theme;
 pub mod ui;
+mod ui_auto;
 
 use std::io;
 use std::sync::Arc;
