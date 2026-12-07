@@ -67,6 +67,7 @@ impl Api for Fake {
             scan_engines: vec!["clamav".into()],
             tor: Some("off".into()),
             session_uptime_secs: None,
+            schedule: None,
         })
     }
     async fn list(&self) -> ApiResult<Vec<TorrentInfo>> {

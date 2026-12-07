@@ -28,6 +28,9 @@ use crate::paths::Paths;
 use crate::quarantine::Quarantine;
 use crate::state::{Plain, Sealer, State};
 use crate::torrents;
+use crate::web::{HostConnector, SamWeb};
+
+mod automation;
 
 const IDENTITY_KEY: &str = "identity.private_key";
 const DHT_NODES_KEY: &str = "dht.nodes";
@@ -41,6 +44,18 @@ pub struct ServiceOptions {
     pub sam_override: Option<SamConfig>,
     /// Sealer for the state store (encryption, phase 7). Plain when `None`.
     pub sealer: Option<Arc<dyn SealerDebug>>,
+    /// Connector for RSS and search (tests). A separate SAM session when `None`.
+    pub web: Option<WebOverride>,
+}
+
+/// A replacement for the RSS/search connector (tests).
+#[derive(Clone)]
+pub struct WebOverride(pub Arc<dyn HostConnector>);
+
+impl std::fmt::Debug for WebOverride {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WebOverride")
+    }
 }
 
 /// `Sealer` that can live in a `Debug` struct.
@@ -70,6 +85,11 @@ pub struct Service {
     /// Bumped to make the supervisor drop the session and create a new one.
     restart_tx: watch::Sender<u64>,
     sam_override: Option<SamConfig>,
+    /// RSS and search: their own transient I2P destination.
+    web: Arc<SamWeb>,
+    web_override: Option<Arc<dyn HostConnector>>,
+    rss: automation::RssRuntime,
+    sched: automation::SchedRuntime,
 }
 
 impl std::fmt::Debug for Service {
@@ -169,8 +189,14 @@ impl Service {
             shutdown_tx,
             restart_tx: watch::channel(0).0,
             sam_override: opts.sam_override,
+            web: Arc::new(SamWeb::new()),
+            web_override: opts.web.map(|w| w.0),
+            rss: automation::RssRuntime::default(),
+            sched: automation::SchedRuntime::default(),
         });
+        *svc.sched.user_limits.lock().expect("sched") = (down, up);
         tokio::spawn(svc.clone().supervise());
+        svc.spawn_automation();
         Ok(svc)
     }
 
@@ -205,6 +231,55 @@ impl Service {
 
     fn stopping(&self) -> bool {
         *self.shutdown_tx.borrow()
+    }
+
+    /// Connector for RSS and search.
+    fn web(&self) -> Arc<dyn HostConnector> {
+        match &self.web_override {
+            Some(w) => w.clone(),
+            None => self.web.clone(),
+        }
+    }
+
+    /// Applies `change` to a copy of the configuration, validates and saves it, then makes
+    /// it current.
+    async fn update_config(&self, change: impl FnOnce(&mut Config)) -> ApiResult<Config> {
+        let mut new_cfg = self.config();
+        change(&mut new_cfg);
+        new_cfg.validate().map_err(ApiError::new)?;
+        let path = self.paths.config_file();
+        let to_save = new_cfg.clone();
+        tokio::task::spawn_blocking(move || to_save.save(&path))
+            .await
+            .map_err(ApiError::new)?
+            .map_err(ApiError::new)?;
+        *self.cfg.write().expect("config") = new_cfg.clone();
+        Ok(new_cfg)
+    }
+
+    /// Adds a torrent; a link is resolved first (a `.torrent` is fetched over I2P).
+    async fn add_request(&self, mut req: AddRequest) -> ApiResult<String> {
+        if let AddSource::Link(link) = &req.source {
+            let link = link.trim().to_owned();
+            if !crate::feed::allowed_link(&link) {
+                return Err(ApiError::new(
+                    "only magnet links and .i2p addresses can be added",
+                ));
+            }
+            req.source = if link
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("magnet:"))
+            {
+                AddSource::Magnet(link)
+            } else {
+                let web = self.web();
+                let page = crate::web::get(web.as_ref(), &link, crate::feed::MAX_TORRENT_BYTES)
+                    .await
+                    .map_err(ApiError::new)?;
+                AddSource::Torrent(page.body)
+            };
+        }
+        self.add_inner(req)
     }
 
     /// SAM endpoint to use, starting the bundled router when needed.
@@ -348,6 +423,8 @@ impl Service {
             *self.current.lock().expect("current") = Some(session.clone());
             self.engine
                 .set_transport(SamTransport::new(session.clone(), 4));
+            self.web
+                .enable(sam.clone(), tunnel_settings(&self.config()));
             if session.is_primary() {
                 self.start_datagrams(&session).await;
             }
@@ -366,6 +443,7 @@ impl Service {
             };
             // Kill switch: no transport until a new session exists.
             self.engine.set_transport(OfflineTransport::new());
+            self.web.disable().await;
             self.save_dht_nodes();
             self.engine.set_dht(None);
             self.engine.set_udp_tracker(None);
@@ -467,6 +545,7 @@ impl Service {
             AddSource::Torrent(bytes) => Source::Metainfo(Arc::new(
                 Metainfo::from_bytes(&bytes).map_err(ApiError::new)?,
             )),
+            AddSource::Link(_) => return Err(ApiError::new("unresolved link")),
         };
         let save_dir = req
             .save_dir
@@ -568,6 +647,7 @@ impl Api for Service {
                 && !cfg.scan.direct_connection)
                 .then(|| self.tor.status().to_string()),
             session_uptime_secs: info.since.map(|t| t.elapsed().as_secs()),
+            schedule: self.schedule_label(),
         })
     }
 
@@ -594,7 +674,7 @@ impl Api for Service {
     }
 
     async fn add(&self, req: AddRequest) -> ApiResult<String> {
-        self.add_inner(req)
+        self.add_request(req).await
     }
 
     async fn pause(&self, id: &str) -> ApiResult<()> {
@@ -690,6 +770,7 @@ impl Api for Service {
     }
 
     async fn set_global_limits(&self, down: u64, up: u64) -> ApiResult<()> {
+        *self.sched.user_limits.lock().expect("sched") = (down, up);
         self.engine.set_global_limits(down, up);
         Ok(())
     }
@@ -732,6 +813,69 @@ impl Api for Service {
         Ok(())
     }
 
+    async fn search(&self, query: &str) -> ApiResult<crate::api::SearchOutcome> {
+        let q = query.trim();
+        if q.is_empty() || q.chars().count() > 200 {
+            return Err(ApiError::new("type 1 to 200 characters to search"));
+        }
+        if *self.router_state.borrow() != RouterState::Ready && self.web_override.is_none() {
+            return Err(ApiError::new(
+                "I2P is not connected yet (kill switch): try again in a moment",
+            ));
+        }
+        let sources = crate::search::sources(&self.config().search);
+        if sources.is_empty() {
+            return Err(ApiError::new("no search source is enabled"));
+        }
+        Ok(crate::search::search_all(self.web(), sources, q).await)
+    }
+
+    async fn rss(&self) -> ApiResult<Vec<crate::api::FeedStatus>> {
+        Ok(self.rss_status())
+    }
+
+    async fn rss_set_feed(&self, feed: crate::api::RssFeed) -> ApiResult<()> {
+        let url = feed.url.trim().to_owned();
+        crate::web::i2p_url(&url).map_err(ApiError::new)?;
+        let feed = crate::api::RssFeed {
+            url: url.clone(),
+            ..feed
+        };
+        self.update_config(|c| match c.rss.feeds.iter_mut().find(|f| f.url == url) {
+            Some(f) => *f = feed,
+            None => c.rss.feeds.push(feed),
+        })
+        .await?;
+        self.rss_check_now(Some(&url))
+    }
+
+    async fn rss_remove_feed(&self, url: &str) -> ApiResult<()> {
+        if !self.config().rss.feeds.iter().any(|f| f.url == url) {
+            return Err(ApiError::new("no such feed"));
+        }
+        self.update_config(|c| c.rss.feeds.retain(|f| f.url != url))
+            .await?;
+        self.rss_forget(url);
+        Ok(())
+    }
+
+    async fn rss_check(&self, url: Option<String>) -> ApiResult<()> {
+        self.rss_check_now(url.as_deref())
+    }
+
+    async fn schedule(&self) -> ApiResult<crate::api::ScheduleStatus> {
+        Ok(crate::api::ScheduleStatus {
+            config: self.config().scheduler,
+            active: self.desired_schedule().1,
+        })
+    }
+
+    async fn set_schedule(&self, config: crate::api::Scheduler) -> ApiResult<()> {
+        self.update_config(|c| c.scheduler = config).await?;
+        self.apply_schedule().await;
+        Ok(())
+    }
+
     async fn shutdown(&self) -> ApiResult<()> {
         if self.stopping() {
             return Ok(());
@@ -749,6 +893,7 @@ impl Api for Service {
             }
         }
         self.shutdown_tx.send_replace(true);
+        self.web.disable().await;
         self.engine.shutdown().await;
         if let Some(s) = self.current.lock().expect("current").take() {
             tokio::spawn(async move { s.close().await });

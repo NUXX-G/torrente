@@ -432,7 +432,7 @@ impl Default for Search {
             sources: vec![SearchSourceConfig {
                 name: "Postman".into(),
                 kind: "postman".into(),
-                url: "http://tracker2.postman.i2p/".into(),
+                url: "http://tracker2.postman.i2p/?view=RSS".into(),
                 enabled: true,
             }],
         }
@@ -566,8 +566,29 @@ impl Config {
                     f.url
                 )));
             }
+            if f.interval_minutes < 10 {
+                return Err(ConfigError::Invalid(format!(
+                    "RSS feed {}: check at most every 10 minutes",
+                    f.url
+                )));
+            }
+            for r in &f.rules {
+                crate::feed::Rule::new(r)
+                    .map_err(|e| ConfigError::Invalid(format!("RSS rule {:?}: {e}", r.name)))?;
+            }
         }
         for s in &self.search.sources {
+            if !crate::search::KINDS.contains(&s.kind.as_str()) {
+                return Err(ConfigError::Invalid(format!(
+                    "search source {}: unknown kind {:?} (known: {})",
+                    s.name,
+                    s.kind,
+                    crate::search::KINDS.join(", ")
+                )));
+            }
+            if s.url.trim().is_empty() && crate::search::default_url(&s.kind).is_some() {
+                continue;
+            }
             if !is_i2p_url(&s.url) {
                 return Err(ConfigError::Invalid(format!(
                     "search source {} is not an .i2p address",
@@ -601,9 +622,17 @@ impl Config {
             ));
         }
         for r in &self.scheduler.rules {
-            crate::config::parse_hhmm(&r.start)
-                .and(crate::config::parse_hhmm(&r.end))
-                .ok_or_else(|| ConfigError::Invalid(format!("bad schedule time {}", r.start)))?;
+            if parse_hhmm(&r.start).is_none() || parse_hhmm(&r.end).is_none() {
+                return Err(ConfigError::Invalid(format!(
+                    "bad schedule time {}–{} (use HH:MM)",
+                    r.start, r.end
+                )));
+            }
+            if r.days.iter().any(|d| !(1..=7).contains(d)) {
+                return Err(ConfigError::Invalid(
+                    "schedule days go from 1 (Monday) to 7 (Sunday)".into(),
+                ));
+            }
         }
         Ok(())
     }

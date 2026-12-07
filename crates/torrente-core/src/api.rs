@@ -373,9 +373,40 @@ pub struct Status {
     /// Tor status when the antimalware lookups use it (phase 8).
     pub tor: Option<String>,
     pub session_uptime_secs: Option<u64>,
+    /// The schedule rule in force, e.g. "paused" or "limit 100/20 KiB/s".
+    #[serde(default)]
+    pub schedule: Option<String>,
 }
 
+pub use crate::config::{RssFeed, RssRule, ScheduleAction, ScheduleRule, Scheduler};
+pub use crate::feed::FeedItem;
 pub use crate::quarantine::Action as QuarantineAction;
+pub use crate::search::{SearchOutcome, SearchResult};
+
+/// An RSS feed and what the last checks found.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FeedStatus {
+    pub feed: RssFeed,
+    pub checked_secs_ago: Option<u64>,
+    pub next_check_secs: Option<u64>,
+    pub error: Option<String>,
+    /// Items of the last check, newest first.
+    pub items: Vec<FeedEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FeedEntry {
+    pub item: FeedItem,
+    /// Added by a download rule.
+    pub downloaded: bool,
+}
+
+/// The scheduler configuration and the rule in force.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScheduleStatus {
+    pub config: Scheduler,
+    pub active: Option<usize>,
+}
 
 /// A torrent in quarantine.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -451,6 +482,8 @@ pub enum AddSource {
     Magnet(String),
     /// Base64 when serialised.
     Torrent(#[serde(with = "b64")] Vec<u8>),
+    /// A magnet, or the `.i2p` address of a .torrent (fetched over I2P by the service).
+    Link(String),
 }
 
 mod b64 {
@@ -498,6 +531,31 @@ pub trait Api: Send + Sync {
     /// Changes the tunnel profile and/or identity mode, or regenerates the persistent
     /// identity. The I2P session is re-created (traffic pauses meanwhile: kill switch).
     async fn set_privacy(&self, _change: PrivacyChange) -> ApiResult<()> {
+        Err(ApiError::new("not supported"))
+    }
+    /// Searches the configured `.i2p` sources.
+    async fn search(&self, _query: &str) -> ApiResult<SearchOutcome> {
+        Err(ApiError::new("not supported"))
+    }
+    /// RSS feeds with their last results.
+    async fn rss(&self) -> ApiResult<Vec<FeedStatus>> {
+        Ok(Vec::new())
+    }
+    /// Adds a feed, or replaces the one with the same URL. `.i2p` only.
+    async fn rss_set_feed(&self, _feed: RssFeed) -> ApiResult<()> {
+        Err(ApiError::new("not supported"))
+    }
+    async fn rss_remove_feed(&self, _url: &str) -> ApiResult<()> {
+        Err(ApiError::new("not supported"))
+    }
+    /// Checks one feed (or all of them) now.
+    async fn rss_check(&self, _url: Option<String>) -> ApiResult<()> {
+        Err(ApiError::new("not supported"))
+    }
+    async fn schedule(&self) -> ApiResult<ScheduleStatus> {
+        Err(ApiError::new("not supported"))
+    }
+    async fn set_schedule(&self, _config: Scheduler) -> ApiResult<()> {
         Err(ApiError::new("not supported"))
     }
     /// Stops the service (daemon) — announces "stopped" and saves the state.

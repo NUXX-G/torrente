@@ -19,7 +19,6 @@ edition = "2021"
 rust-version = "1.92"
 license = "MIT"
 repository = "https://github.com/<USUARIO>/torrente"
-homepage = "https://github.com/<USUARIO>/torrente"
 authors = ["Torrente contributors"]
 publish = false
 
@@ -31,7 +30,6 @@ torrente-bt = { path = "crates/torrente-bt" }
 torrente-scan = { path = "crates/torrente-scan" }
 torrente-tor = { path = "crates/torrente-tor" }
 torrente-core = { path = "crates/torrente-core" }
-torrente-remote = { path = "crates/torrente-remote" }
 torrente-tui = { path = "crates/torrente-tui" }
 
 tokio = { version = "1.47", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "fs", "process", "signal"] }
@@ -68,7 +66,6 @@ clap = { version = "4", features = ["derive"] }
 infer = "0.19"
 regex = "1"
 feed-rs = "2"
-minisign-verify = "0.2"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 webpki-roots = "1"

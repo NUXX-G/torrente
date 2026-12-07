@@ -14,8 +14,9 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::api::{
-    AddRequest, Api, ApiError, ApiResult, Detail, Priority, PrivacyChange, QuarantineAction,
-    QuarantineItem, Status, TorrentInfo,
+    AddRequest, Api, ApiError, ApiResult, Detail, FeedStatus, Priority, PrivacyChange,
+    QuarantineAction, QuarantineItem, RssFeed, ScheduleStatus, Scheduler, SearchOutcome, Status,
+    TorrentInfo,
 };
 use crate::fsutil::write_private;
 use crate::paths::Paths;
@@ -67,6 +68,23 @@ pub enum Request {
     QuarantineAct {
         id: String,
         action: QuarantineAction,
+    },
+    Search {
+        query: String,
+    },
+    Rss,
+    RssSetFeed {
+        feed: RssFeed,
+    },
+    RssRemoveFeed {
+        url: String,
+    },
+    RssCheck {
+        url: Option<String>,
+    },
+    Schedule,
+    SetSchedule {
+        config: Scheduler,
     },
     SetGlobalLimits {
         down: u64,
@@ -154,6 +172,13 @@ async fn dispatch(api: &dyn Api, req: Request) -> Reply {
         Request::SetPrivacy { change } => api.set_privacy(change).await.map(ok),
         Request::Quarantine => api.quarantine().await.map(ok),
         Request::QuarantineAct { id, action } => api.quarantine_act(&id, action).await.map(ok),
+        Request::Search { query } => api.search(&query).await.map(ok),
+        Request::Rss => api.rss().await.map(ok),
+        Request::RssSetFeed { feed } => api.rss_set_feed(feed).await.map(ok),
+        Request::RssRemoveFeed { url } => api.rss_remove_feed(&url).await.map(ok),
+        Request::RssCheck { url } => api.rss_check(url).await.map(ok),
+        Request::Schedule => api.schedule().await.map(ok),
+        Request::SetSchedule { config } => api.set_schedule(config).await.map(ok),
         Request::Shutdown => api.shutdown().await.map(ok),
     };
     r.unwrap_or_else(|e| Reply::Err(e.0))
@@ -422,6 +447,31 @@ impl Api for IpcClient {
         })
         .await
     }
+    async fn search(&self, query: &str) -> ApiResult<SearchOutcome> {
+        self.call_as(Request::Search {
+            query: query.into(),
+        })
+        .await
+    }
+    async fn rss(&self) -> ApiResult<Vec<FeedStatus>> {
+        self.call_as(Request::Rss).await
+    }
+    async fn rss_set_feed(&self, feed: RssFeed) -> ApiResult<()> {
+        self.call_as(Request::RssSetFeed { feed }).await
+    }
+    async fn rss_remove_feed(&self, url: &str) -> ApiResult<()> {
+        self.call_as(Request::RssRemoveFeed { url: url.into() })
+            .await
+    }
+    async fn rss_check(&self, url: Option<String>) -> ApiResult<()> {
+        self.call_as(Request::RssCheck { url }).await
+    }
+    async fn schedule(&self) -> ApiResult<ScheduleStatus> {
+        self.call_as(Request::Schedule).await
+    }
+    async fn set_schedule(&self, config: Scheduler) -> ApiResult<()> {
+        self.call_as(Request::SetSchedule { config }).await
+    }
     async fn set_torrent_limits(&self, id: &str, down: u64, up: u64) -> ApiResult<()> {
         self.call_as(Request::SetTorrentLimits {
             id: id.into(),
@@ -476,6 +526,7 @@ mod tests {
                 scan_engines: Vec::new(),
                 tor: None,
                 session_uptime_secs: None,
+                schedule: None,
             })
         }
         async fn list(&self) -> ApiResult<Vec<TorrentInfo>> {
@@ -487,7 +538,7 @@ mod tests {
         async fn add(&self, req: AddRequest) -> ApiResult<String> {
             match req.source {
                 AddSource::Torrent(b) => Ok(format!("{}", b.len())),
-                AddSource::Magnet(m) => Ok(m),
+                AddSource::Magnet(m) | AddSource::Link(m) => Ok(m),
             }
         }
         async fn pause(&self, id: &str) -> ApiResult<()> {
