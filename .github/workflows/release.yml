@@ -90,7 +90,9 @@ jobs:
       - name: Build (static musl, in Alpine)
         if: contains(matrix.target, 'linux-musl')
         run: |
-          docker run --rm -v "$PWD:/src" -w /src rust:1-alpine sh -c \
+          # aarch64: Alpine's GCC emits outline atomics (libgcc helpers) that a static Rust link
+          # does not pull in; compile the vendored libdbus with inline atomics instead.
+          docker run --rm -v "$PWD:/src" -w /src -e CFLAGS_aarch64_unknown_linux_musl=-mno-outline-atomics rust:1-alpine sh -c \
             "apk add -q musl-dev perl make pkgconf linux-headers && \
              cargo build --release --locked -p torrente --features vendored"
           mkdir out && cp target/release/torrente out/torrente
