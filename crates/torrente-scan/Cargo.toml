@@ -18,7 +18,6 @@ md-5.workspace = true
 hex.workspace = true
 infer.workspace = true
 thiserror.workspace = true
-tracing.workspace = true
 torrente-http.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true

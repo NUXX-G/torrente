@@ -6550,7 +6550,6 @@ dependencies = [
  "torrente-sam",
  "torrente-scan",
  "torrente-tui",
- "tracing",
  "tracing-subscriber",
 ]
 
@@ -6664,7 +6663,6 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "torrente-http",
- "tracing",
  "webpki-roots",
 ]
 

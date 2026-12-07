@@ -153,7 +153,7 @@ fn init_logs(paths: &Paths, cfg: &Config) {
         .open(&path)
     {
         let _ = tracing_subscriber::fmt()
-            .with_env_filter(tracing_subscriber::EnvFilter::new(format!("torrente={level},torrente_core={level},torrente_bt={level},torrente_sam={level},torrente_i2pd={level}")))
+            .with_env_filter(tracing_subscriber::EnvFilter::new(format!("torrente={level},torrente_core={level},torrente_bt={level},torrente_sam={level},torrente_i2pd={level},torrente_scan={level},torrente_tor={level}")))
             .with_ansi(false)
             .with_writer(Arc::new(file))
             .try_init();
