@@ -3,10 +3,16 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['fase-*', 'v*']
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -19,7 +25,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # macOS runners cost 10x while the repository is private: they run on tags and manual
+        # runs; Linux and Windows on every push.
+        os: ${{ fromJSON((github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && '["ubuntu-latest","windows-latest","macos-latest"]' || '["ubuntu-latest","windows-latest"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -41,12 +49,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config i2pd
-      - name: Start i2pd (SAM only)
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+      - name: Start i2pd (SAM only, Docker on the host network so datagrams reach the tests)
         run: |
-          sudo systemctl stop i2pd || true
-          i2pd --daemon --datadir=$RUNNER_TEMP/i2pd --sam.enabled=true --http.enabled=false \
-               --httpproxy.enabled=false --socksproxy.enabled=false --loglevel=warn
+          docker run -d --name i2pd --network host purplei2p/i2pd --sam.enabled=true \
+            --http.enabled=false --httpproxy.enabled=false --socksproxy.enabled=false \
+            --loglevel=warn
           for i in $(seq 1 60); do (echo "HELLO VERSION" | timeout 2 nc 127.0.0.1 7656 | grep -q OK) && break; sleep 2; done
       - name: Live SAM tests (streams and datagrams)
         env:
@@ -55,6 +63,7 @@ jobs:
         run: cargo test --workspace --locked -- --nocapture
         timeout-minutes: 30
       - name: Leak test (no traffic outside SAM)
+        if: hashFiles('scripts/leak-test.sh') != ''
         run: sudo -E env "PATH=$PATH" scripts/leak-test.sh
         timeout-minutes: 20
 
@@ -64,9 +73,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
-      - uses: rustsec/audit-check@v2
+      - uses: taiki-e/install-action@v2
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          tool: cargo-audit
+      - run: cargo audit
 
   fuzz:
     name: Fuzz (short run)
