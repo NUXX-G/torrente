@@ -163,6 +163,42 @@ impl Api for Fake {
     async fn shutdown(&self) -> ApiResult<()> {
         Ok(())
     }
+    async fn quarantine(&self) -> ApiResult<Vec<QuarantineItem>> {
+        let file = |path: &str, verdict: &str, detail: Option<&str>| ScannedFile {
+            path: path.into(),
+            size: 123_456,
+            verdict: verdict.into(),
+            detail: detail.map(Into::into),
+            sha256: "e3".repeat(32),
+            findings: Vec::new(),
+            engines: vec![("clamav".into(), verdict.into(), detail.map(Into::into))],
+        };
+        Ok(vec![
+            QuarantineItem {
+                id: "cd".repeat(20),
+                name: "Sample media collection".into(),
+                status: "held".into(),
+                destination: "/home/user/Downloads".into(),
+                note: None,
+                files: vec![
+                    file("set/video.mkv", "clean", None),
+                    file(
+                        "set/player.exe",
+                        "malicious",
+                        Some("clamav: Win.Test.Sample"),
+                    ),
+                ],
+            },
+            QuarantineItem {
+                id: "ef".repeat(20),
+                name: "Another download".into(),
+                status: "downloading".into(),
+                destination: "/home/user/Downloads".into(),
+                note: None,
+                files: Vec::new(),
+            },
+        ])
+    }
 }
 
 #[tokio::test]
@@ -174,6 +210,7 @@ async fn renders_everything_at_many_sizes() {
             opts.ascii = ascii;
             opts.vim = true;
             let mut app = new_app(Arc::new(Fake), &opts);
+            app.screen = Screen::Quarantine;
             app.refresh().await;
             for screen in Screen::ALL {
                 app.screen = screen;
@@ -194,6 +231,14 @@ async fn renders_everything_at_many_sizes() {
                         Modal::Profile { sel: 2 },
                         Modal::Profile { sel: 3 },
                         Modal::Regenerate,
+                        Modal::QRelease {
+                            id: "x".into(),
+                            name: "y".into(),
+                        },
+                        Modal::QDelete {
+                            id: "x".into(),
+                            name: "y".into(),
+                        },
                     ] {
                         app.modal = modal;
                         for (w, h) in [(1, 1), (10, 4), (40, 12), (80, 24), (120, 34), (250, 70)] {
@@ -240,4 +285,28 @@ async fn settings_and_profile_chooser() {
     println!("{text}");
     assert!(text.contains("Rápido"));
     assert!(text.contains("Aviso"), "the Fast profile shows a warning");
+}
+
+#[tokio::test]
+async fn quarantine_screen_shows_verdicts() {
+    let mut opts = TuiOptions::from_config(&Config::default(), true);
+    opts.language = Language::En;
+    let mut app = new_app(Arc::new(Fake), &opts);
+    app.screen = Screen::Quarantine;
+    app.refresh().await;
+    let text = snapshot::to_text(&snapshot::render(&mut app, 130, 34));
+    println!("{text}");
+    assert!(text.contains("Sample media collection"), "{text}");
+    assert!(text.contains("[held]"));
+    assert!(text.contains("MALICIOUS"));
+    assert!(text.contains("Win.Test.Sample"));
+    assert!(text.contains("in quarantine (F4)"), "status bar alert");
+    assert!(text.contains("r release"));
+    app.modal = Modal::QRelease {
+        id: "cd".repeat(20),
+        name: "Sample media collection".into(),
+    };
+    let text = snapshot::to_text(&snapshot::render(&mut app, 130, 34));
+    assert!(text.contains("Release from quarantine"), "{text}");
+    assert!(text.contains("yes, I understand"));
 }

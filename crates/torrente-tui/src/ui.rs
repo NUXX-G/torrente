@@ -30,6 +30,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     match app.screen {
         Screen::Torrents => torrents_screen(f, app, rows[1]),
         Screen::Settings => settings_screen(f, app, rows[1]),
+        Screen::Quarantine => quarantine_screen(f, app, rows[1]),
         other => placeholder(f, app, rows[1], other),
     }
     status_bar(f, app, rows[2]);
@@ -42,7 +43,172 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Modal::Quit => quit_dialog(f, app),
         Modal::Profile { sel } => profile_dialog(f, app, sel),
         Modal::Regenerate => regenerate_dialog(f, app),
+        Modal::QRelease { name, .. } => quarantine_dialog(f, app, &name, true),
+        Modal::QDelete { name, .. } => quarantine_dialog(f, app, &name, false),
     }
+}
+
+fn verdict_style(app: &App, v: &str) -> Style {
+    let t = &app.theme;
+    match v {
+        "clean" => t.style(t.ok),
+        "malicious" | "error" => t.style(t.err).add_modifier(Modifier::BOLD),
+        "suspicious" => t.style(t.warn).add_modifier(Modifier::BOLD),
+        _ => t.style(t.dim),
+    }
+}
+
+fn verdict_text(app: &App, v: &str) -> String {
+    app.i18n.t(&format!("verdict.{v}")).to_owned()
+}
+
+/// Quarantine: what is being analysed or held, file by file, and what to do with it.
+fn quarantine_screen(f: &mut Frame, app: &App, area: Rect) {
+    let t = &app.theme;
+    let mut engines = vec![app.t("quarantine.filetype").to_owned()];
+    let mut no_clam = false;
+    if let Some(st) = &app.status {
+        engines.extend(st.scan_engines.iter().cloned());
+        no_clam = !st.scan_engines.iter().any(|e| e == "clamav");
+    }
+    let mut lines = vec![Line::from(vec![
+        Span::styled(format!("{}: ", app.t("quarantine.engines")), t.style(t.dim)),
+        Span::raw(engines.join(", ")),
+    ])];
+    if no_clam {
+        lines.push(Line::styled(
+            app.t("quarantine.no_clamav").to_owned(),
+            t.style(t.warn),
+        ));
+    }
+    lines.push(Line::raw(""));
+    if app.quarantine.is_empty() {
+        lines.push(Line::styled(
+            app.t("quarantine.empty").to_owned(),
+            t.style(t.dim),
+        ));
+    }
+    let width = area.width.saturating_sub(4) as usize;
+    for (i, item) in app.quarantine.iter().enumerate() {
+        let sel = i == app.q_sel;
+        let mark = if sel { "> " } else { "  " };
+        let style = if sel { t.selected() } else { t.base() };
+        let status = app
+            .i18n
+            .t(&format!("quarantine.status.{}", item.status))
+            .to_owned();
+        lines.push(Line::from(vec![
+            Span::styled(
+                fmt::ellipsis(&format!("{mark}{}", item.name), width.saturating_sub(16)),
+                style,
+            ),
+            Span::styled(
+                format!("  [{status}]"),
+                verdict_style(
+                    app,
+                    if item.status == "held" {
+                        "suspicious"
+                    } else {
+                        ""
+                    },
+                ),
+            ),
+        ]));
+        if !sel {
+            continue;
+        }
+        lines.push(Line::styled(
+            fmt::ellipsis(
+                &format!("    {}: {}", app.t("quarantine.dest"), item.destination),
+                width,
+            ),
+            t.style(t.dim),
+        ));
+        if let Some(n) = &item.note {
+            lines.push(Line::styled(format!("    {n}"), t.style(t.warn)));
+        }
+        for file in &item.files {
+            let mut spans = vec![
+                Span::styled(
+                    format!("    {:<12}", verdict_text(app, &file.verdict)),
+                    verdict_style(app, &file.verdict),
+                ),
+                Span::raw(fmt::ellipsis(&file.path, width.saturating_sub(30))),
+                Span::styled(format!("  {}", fmt::bytes(file.size)), t.style(t.dim)),
+            ];
+            if file.verdict != "clean" {
+                if let Some(d) = &file.detail {
+                    spans.push(Span::styled(
+                        format!("  {d}"),
+                        verdict_style(app, &file.verdict),
+                    ));
+                }
+            }
+            lines.push(Line::from(spans));
+            for (e, v, d) in file.engines.iter().filter(|(_, v, _)| v != "clean") {
+                lines.push(Line::styled(
+                    format!(
+                        "                {e}: {}{}",
+                        verdict_text(app, v),
+                        d.as_deref().map(|d| format!(" ({d})")).unwrap_or_default()
+                    ),
+                    t.style(t.dim),
+                ));
+            }
+            if !file.sha256.is_empty() {
+                lines.push(Line::styled(
+                    format!("                sha256 {}", file.sha256),
+                    t.style(t.dim),
+                ));
+            }
+        }
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(
+        app.t("quarantine.keys").to_owned(),
+        t.style(t.accent),
+    ));
+    f.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(block(app, app.t(Screen::Quarantine.key())))
+            .style(t.base()),
+        area,
+    );
+}
+
+fn quarantine_dialog(f: &mut Frame, app: &App, name: &str, release: bool) {
+    let area = centered(f.area(), 70, 9);
+    f.render_widget(Clear, area);
+    let (title, question) = if release {
+        ("quarantine.release_title", "quarantine.release_question")
+    } else {
+        ("quarantine.delete_title", "quarantine.delete_question")
+    };
+    let lines = vec![
+        Line::styled(
+            fmt::ellipsis(name, area.width.saturating_sub(4) as usize),
+            app.theme.title(),
+        ),
+        Line::raw(""),
+        Line::raw(app.t(question).to_owned()),
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled(
+                app.t("quarantine.yes").to_owned(),
+                app.theme.style(app.theme.err),
+            ),
+            Span::raw("   "),
+            Span::raw(app.t("quit.no").to_owned()),
+        ]),
+    ];
+    f.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: true })
+            .block(block(app, app.t(title)))
+            .style(app.theme.base()),
+        area,
+    );
 }
 
 /// Settings: privacy choices with what each one costs, and what affects speed.
@@ -394,7 +560,11 @@ fn torrent_row<'a>(app: &App, t: &TorrentInfo, cols: &[(&str, Constraint)]) -> R
                 }
                 s
             }
-            "col.scan" => t.verdict.clone().unwrap_or_else(|| "—".into()),
+            "col.scan" => t
+                .verdict
+                .as_deref()
+                .map(|v| app.i18n.t(&format!("verdict.{v}")).to_owned())
+                .unwrap_or_else(|| "—".into()),
             _ => String::new(),
         };
         let style = match *k {
@@ -794,6 +964,20 @@ fn status_bar(f: &mut Frame, app: &App, area: Rect) {
             ));
             spans.push(Span::styled(app.t(st.router.key()).to_owned(), t.style(rc)));
             spans.push(sep.clone());
+            // Alert early: it must stay visible on narrow terminals.
+            if st.quarantine_held > 0 {
+                spans.push(Span::styled(
+                    format!(
+                        "{} {} {}",
+                        if t.ascii { "!" } else { "⚠" },
+                        st.quarantine_held,
+                        app.t("status.quarantine")
+                    ),
+                    t.style(t.warn).add_modifier(Modifier::BOLD),
+                ));
+                spans.push(sep.clone());
+            }
+
             let pk = format!("profile.{}", st.tunnel_profile);
             spans.push(Span::styled(
                 format!("{}: ", app.t("status.profile")),

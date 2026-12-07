@@ -192,6 +192,23 @@ impl Quarantine {
         );
     }
 
+    /// One word for the torrent list: pending (downloading into quarantine), scanning, or the
+    /// worst verdict among its files.
+    pub fn summary(&self, id: &InfoHash) -> Option<String> {
+        let r = self.record(id)?;
+        Some(match r.status {
+            Status::Downloading => "pending".into(),
+            Status::Scanning => "scanning".into(),
+            _ => r
+                .reports
+                .iter()
+                .map(|f| &f.verdict)
+                .max_by_key(|v| v.severity())?
+                .label()
+                .into(),
+        })
+    }
+
     /// Torrents still in quarantine (for the interface), with their names.
     pub fn list(&self) -> Vec<(InfoHash, String, Record)> {
         self.engine

@@ -10,7 +10,8 @@ use crossterm::event::{
 };
 use ratatui::layout::Rect;
 use torrente_core::api::{
-    AddRequest, AddSource, Api, Detail, Priority, PrivacyChange, Status, TorrentInfo,
+    AddRequest, AddSource, Api, Detail, Priority, PrivacyChange, QuarantineAction, QuarantineItem,
+    Status, TorrentInfo,
 };
 use torrente_core::config::{IdentityMode, TunnelProfile};
 
@@ -103,6 +104,16 @@ pub enum Modal {
     },
     /// Confirm throwing away the persistent identity.
     Regenerate,
+    /// Confirm releasing a flagged torrent from quarantine.
+    QRelease {
+        id: String,
+        name: String,
+    },
+    /// Confirm deleting a quarantined torrent and its files.
+    QDelete {
+        id: String,
+        name: String,
+    },
 }
 
 /// What the event loop must do after an input.
@@ -144,6 +155,8 @@ pub struct App {
     pub hits: Hits,
     /// When true, quitting asks first (the service runs inside this process).
     pub owns_service: bool,
+    pub quarantine: Vec<QuarantineItem>,
+    pub q_sel: usize,
 }
 
 impl App {
@@ -163,6 +176,8 @@ impl App {
             detail: None,
             file_sel: 0,
             history: VecDeque::with_capacity(HISTORY),
+            quarantine: Vec::new(),
+            q_sel: 0,
             message: None,
             connected: true,
             hits: Hits::default(),
@@ -229,6 +244,12 @@ impl App {
                 }
             }
             self.selected = self.selected.min(self.torrents.len().saturating_sub(1));
+        }
+        if self.screen == Screen::Quarantine {
+            if let Ok(q) = self.api.quarantine().await {
+                self.quarantine = q;
+                self.q_sel = self.q_sel.min(self.quarantine.len().saturating_sub(1));
+            }
         }
         let id = self.current().map(|t| t.id.clone());
         self.detail = match id {
@@ -353,6 +374,20 @@ impl App {
                 }
                 return Action::Refresh;
             }
+            Modal::QRelease { id, .. } | Modal::QDelete { id, .. } => {
+                let release = matches!(self.modal, Modal::QRelease { .. });
+                self.modal = Modal::None;
+                if matches!(k.code, KeyCode::Char('y' | 'Y' | 's' | 'S')) {
+                    let (act, msg) = if release {
+                        (QuarantineAction::Release, "msg.released")
+                    } else {
+                        (QuarantineAction::Delete, "msg.deleted")
+                    };
+                    let r = self.api.quarantine_act(&id, act).await;
+                    self.report(r.map(|_| msg));
+                }
+                return Action::Refresh;
+            }
             Modal::Quit => {
                 return match k.code {
                     KeyCode::Char('y' | 'Y' | 's' | 'S') | KeyCode::Enter => Action::Quit,
@@ -380,7 +415,7 @@ impl App {
             }
             KeyCode::F(n @ 1..=6) => {
                 self.screen = Screen::ALL[(n - 1) as usize];
-                Action::None
+                Action::Refresh
             }
             KeyCode::Char('T') => {
                 self.theme = self.theme.toggled();
@@ -427,6 +462,7 @@ impl App {
                 }
                 Action::None
             }
+            _ if self.screen == Screen::Quarantine => self.key_quarantine(k).await,
             _ if self.screen != Screen::Torrents => Action::None,
             KeyCode::Up if shift && self.tab == Tab::Files => {
                 self.file_sel = self.file_sel.saturating_sub(1);
@@ -542,6 +578,59 @@ impl App {
     }
 
     /// Shows the outcome of an API call in the message line.
+    async fn key_quarantine(&mut self, k: KeyEvent) -> Action {
+        let n = self.quarantine.len();
+        let up = matches!(k.code, KeyCode::Up) || (self.vim && k.code == KeyCode::Char('k'));
+        let down = matches!(k.code, KeyCode::Down) || (self.vim && k.code == KeyCode::Char('j'));
+        if up {
+            self.q_sel = self.q_sel.saturating_sub(1);
+            return Action::None;
+        }
+        if down {
+            self.q_sel = (self.q_sel + 1).min(n.saturating_sub(1));
+            return Action::None;
+        }
+        let Some(item) = self.quarantine.get(self.q_sel).cloned() else {
+            return Action::None;
+        };
+        let decided = matches!(item.status.as_str(), "held" | "kept");
+        match k.code {
+            KeyCode::Char('r') | KeyCode::Enter => {
+                if decided {
+                    self.modal = Modal::QRelease {
+                        id: item.id,
+                        name: item.name,
+                    };
+                } else {
+                    let m = self.t("quarantine.busy").to_owned();
+                    self.info(m);
+                }
+                Action::None
+            }
+            KeyCode::Char('K') => {
+                if decided {
+                    let r = self
+                        .api
+                        .quarantine_act(&item.id, QuarantineAction::Keep)
+                        .await;
+                    self.report(r.map(|_| "msg.kept"));
+                } else {
+                    let m = self.t("quarantine.busy").to_owned();
+                    self.info(m);
+                }
+                Action::Refresh
+            }
+            KeyCode::Delete | KeyCode::Char('x') => {
+                self.modal = Modal::QDelete {
+                    id: item.id,
+                    name: item.name,
+                };
+                Action::None
+            }
+            _ => Action::None,
+        }
+    }
+
     fn report(&mut self, r: torrente_core::api::ApiResult<&str>) {
         match r {
             Ok(key) => {

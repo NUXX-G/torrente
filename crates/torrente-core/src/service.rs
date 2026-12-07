@@ -570,7 +570,16 @@ impl Api for Service {
     }
 
     async fn list(&self) -> ApiResult<Vec<TorrentInfo>> {
-        Ok(self.engine.list().iter().map(TorrentInfo::from).collect())
+        Ok(self
+            .engine
+            .list()
+            .iter()
+            .map(|s| {
+                let mut t = TorrentInfo::from(s);
+                t.verdict = self.quarantine.summary(&s.id);
+                t
+            })
+            .collect())
     }
 
     async fn detail(&self, id: &str) -> ApiResult<Detail> {
