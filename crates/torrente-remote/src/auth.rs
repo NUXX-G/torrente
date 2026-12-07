@@ -124,10 +124,56 @@ impl Limiter {
     }
 
     pub fn failed(&self, client: &[u8; 32], now: Instant) {
-        self.global.lock().expect("limiter").push(now);
+        let mut g = self.global.lock().expect("limiter");
         let mut c = self.clients.lock().expect("limiter");
+        Self::record(&mut g, &mut c, client, now);
+    }
+
+    fn record(
+        g: &mut Vec<Instant>,
+        c: &mut HashMap<[u8; 32], Vec<Instant>>,
+        client: &[u8; 32],
+        now: Instant,
+    ) {
+        g.push(now);
         if c.len() < 10_000 || c.contains_key(client) {
             c.entry(*client).or_default().push(now);
+        }
+    }
+
+    /// Atomically checks the limits and, if allowed, counts the attempt as failed until
+    /// [`Limiter::refund`] says otherwise. Use this around a password check.
+    pub fn reserve(&self, client: &[u8; 32], now: Instant) -> bool {
+        let mut g = self.global.lock().expect("limiter");
+        Self::prune(&mut g, now);
+        if g.len() as u32 >= self.max_global {
+            return false;
+        }
+        let mut c = self.clients.lock().expect("limiter");
+        c.retain(|_, v| {
+            Self::prune(v, now);
+            !v.is_empty()
+        });
+        if c.get(client)
+            .is_some_and(|v| v.len() as u32 >= self.max_per_client)
+        {
+            return false;
+        }
+        Self::record(&mut g, &mut c, client, now);
+        true
+    }
+
+    /// Takes back an attempt made with [`Limiter::reserve`] (the password was right).
+    pub fn refund(&self, client: &[u8; 32], at: Instant) {
+        let mut g = self.global.lock().expect("limiter");
+        if let Some(i) = g.iter().rposition(|t| *t == at) {
+            g.remove(i);
+        }
+        let mut c = self.clients.lock().expect("limiter");
+        if let Some(v) = c.get_mut(client) {
+            if let Some(i) = v.iter().rposition(|t| *t == at) {
+                v.remove(i);
+            }
         }
     }
 
@@ -248,6 +294,27 @@ mod tests {
         assert!(!l.allowed(&[99; 32], t));
         assert!(l.allowed(&a, t + WINDOW), "window passed");
         l.succeeded(&a);
+    }
+
+    #[test]
+    fn reservations_are_atomic_and_refundable() {
+        let l = Limiter::new(2);
+        let t = Instant::now();
+        let c = [7u8; 32];
+        // Two concurrent attempts reserve both slots; a third is refused before any check.
+        assert!(l.reserve(&c, t));
+        assert!(l.reserve(&c, t));
+        assert!(!l.reserve(&c, t));
+        // One turned out right: its slot comes back.
+        l.refund(&c, t);
+        assert!(l.reserve(&c, t));
+        assert!(!l.reserve(&c, t));
+        // Global: 8 reservations from different clients lock everyone.
+        let l = Limiter::new(2);
+        for i in 0..8u8 {
+            assert!(l.reserve(&[i; 32], t));
+        }
+        assert!(!l.reserve(&[200; 32], t));
     }
 
     #[test]

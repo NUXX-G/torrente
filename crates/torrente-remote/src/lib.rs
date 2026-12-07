@@ -153,7 +153,9 @@ impl Remote {
     }
 
     async fn login(&self, req: &IncomingRequest, client: &[u8; 32], now: Instant) -> Reply {
-        if !self.limiter.allowed(client, now) {
+        // Counted as a failure up front (atomically with the check), so connections queued
+        // on the verification semaphore cannot exceed the limits; refunded on success.
+        if !self.limiter.reserve(client, now) {
             return Reply::html(
                 429,
                 pages::login(Some(
@@ -162,6 +164,7 @@ impl Remote {
             );
         }
         let Some(phc) = (self.hash)() else {
+            self.limiter.refund(client, now);
             return Reply::html(403, pages::message("No password is set."));
         };
         let password = form(&req.body).remove("password").unwrap_or_default();
@@ -172,11 +175,11 @@ impl Remote {
                 .unwrap_or(false)
         };
         if !ok {
-            self.limiter.failed(client, now);
             // A fixed delay on top of Argon2: slows scripted guessing further.
             tokio::time::sleep(Duration::from_secs(1)).await;
             return Reply::html(401, pages::login(Some("Wrong password.")));
         }
+        self.limiter.refund(client, now);
         self.limiter.succeeded(client);
         let (token, _) = self.sessions.create(now);
         let mut r = Reply::redirect("/");
