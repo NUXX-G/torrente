@@ -48,7 +48,7 @@ for (const f of ['Torrente.Torrente.yaml', 'Torrente.Torrente.installer.yaml', '
 }
 fill('aur/PKGBUILD', 'aur/PKGBUILD');
 // .SRCINFO, as `makepkg --printsrcinfo` would write it for this PKGBUILD.
-const url = 'https://github.com/<USUARIO>/torrente';
+const url = 'https://github.com/NUXX-G/torrente';
 fs.writeFileSync(path.join(out, 'aur/.SRCINFO'), [
   'pkgbase = torrente-bin',
   '\tpkgdesc = Private BitTorrent client that works only over I2P',

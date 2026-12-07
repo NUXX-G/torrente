@@ -49,11 +49,13 @@ docker exec "$NAME" sh -c '
   done
   if [ -z "$ready" ]; then echo "FAIL: router not ready after 450 s"; $T status; tail -30 /w/daemon.log; exit 1; fi
   echo "OK: bundled i2pd started by Torrente, I2P ready after ~${ready}s"
-  pgrep -a i2pd | sed "s/^/   /" | cut -c1-160
+  # i2pd renames its process (i2pd-daemon): find it by its executable path.
+  router_pid() { ps -eo pid=,args= | awk "\$2==\"/opt/torrente/i2pd\" {print \$1}"; }
+  echo "   i2pd running as pid $(router_pid)"
   echo "== doctor"
   $T doctor; echo "doctor exit status: $?"
   echo "== kill switch: killing the router"
-  pkill -9 -x i2pd
+  kill -9 "$(router_pid)"
   engaged=""
   for i in $(seq 1 20); do
     sleep 1
@@ -68,6 +70,6 @@ docker exec "$NAME" sh -c '
   done
   [ -n "$back" ] || { echo "FAIL: did not recover"; $T status; tail -30 /w/daemon.log; exit 1; }
   echo "OK: router restarted and traffic resumed after ~${back}s"
-  $T stop
+  $T stop || true
 '
 echo "Bundled-router test passed."

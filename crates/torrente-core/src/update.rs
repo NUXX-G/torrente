@@ -20,7 +20,7 @@ use minisign_verify::{PublicKey, Signature};
 use sha2::{Digest, Sha256};
 
 /// `owner/name` on GitHub. Replaced when the repository is published.
-pub const REPOSITORY: &str = "<USUARIO>/torrente";
+pub const REPOSITORY: &str = "NUXX-G/torrente";
 
 /// minisign public key that signs releases (key id F31239790C0D0A25).
 pub const RELEASE_PUBLIC_KEY: &str = "RWQlCg0MeTkS8/GRjaS3JzuPogfw3xyeatJJ+Cr8oOG8cqc3M8SflDNu";
@@ -30,6 +30,8 @@ pub const SIGNATURE: &str = "SHA256SUMS.minisig";
 const MAX_SUMS: usize = 64 * 1024;
 const MAX_SIGNATURE: usize = 4 * 1024;
 pub const MAX_BINARY: usize = 200 * 1024 * 1024;
+/// Bytes read from a response that is not the file (error or redirect page).
+const ERROR_PAGE_ALLOWANCE: usize = 512 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Version(pub u32, pub u32, pub u32);
@@ -140,13 +142,18 @@ impl Fetcher for TorFetcher {
         let limits = torrente_http::Limits {
             max_header_bytes: 32 * 1024,
             max_headers: 100,
-            max_body: max,
+            // Error and redirect pages can be larger than a small file (GitHub's 404 page is
+            // ~10 KB): read up to this much, then enforce `max` on the file itself.
+            max_body: max.max(ERROR_PAGE_ALLOWANCE),
             timeout: Duration::from_secs(900),
         };
         for _ in 0..6 {
             let req = torrente_http::Request::get(url.clone());
             let resp = torrente_scan::online::https_with(&conn, &req, limits).await?;
             match resp.status {
+                200 if resp.body.len() > max => {
+                    return Err(format!("{file}: larger than the {max} byte limit"))
+                }
                 200 => return Ok(resp.body),
                 301 | 302 | 303 | 307 | 308 => {
                     let loc = resp
