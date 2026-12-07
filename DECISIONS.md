@@ -329,3 +329,51 @@ each section.
   (max 10 MiB), so the TUI/CLI never touch the network themselves.
 - Network work in the TUI (search, adding a link) runs in background tasks; the screen keeps
   refreshing.
+
+## Remote control (phase 10)
+
+- **Only an I2P service, on its own destination.** The web interface is served on a STREAM
+  session separate from the BitTorrent destination and from the RSS/search one, so the
+  remote address cannot be linked to the swarm address. It never listens on TCP/IP (no
+  localhost, no LAN). It is created only while the main SAM session is up and torn down by
+  the kill switch with everything else. Off by default; enabling it needs a password.
+- **Address.** Ephemeral by default (new `.b32.i2p` each start). `persistent_address`
+  stores the private key in the state store (encrypted when state encryption is on);
+  `torrente remote new-address` throws it away.
+- **Split.** `torrente-core` owns the SAM side and defines the `RemoteHandler` trait;
+  `torrente-remote` owns HTTP, authentication and pages. The core never depends on the web
+  code; the binary wires them together.
+- **Password.** Argon2id (`argon2` crate, RustCrypto) with m=64 MiB, t=3, p=1, stored as a
+  PHC string in the config; only `$argon2id$` hashes are accepted when verifying (no
+  downgrade to argon2i/d or other schemes). Policy: ≥12 characters, ≥6 distinct; under 16
+  characters it also needs three of lowercase/uppercase/digits/symbols (long passphrases are
+  strong by length and easy to type on a phone).
+- **Rate limiting.** Failed logins are counted per client destination (SHA-256 of the peer
+  destination that SAM reports) *and* globally (4× the per-client limit), in a 15-minute
+  window. A per-client limit alone is weak because I2P destinations are free to make; the
+  global limit bounds total guessing at a few dozen tries per 15 min. While locked the
+  password is not even checked (no oracle). Only one Argon2 verification runs at a time
+  (semaphore) and at most 16 connections are served at once, so login floods cannot exhaust
+  CPU or memory. A side effect is that an attacker can lock the owner out for 15 minutes —
+  accepted: availability of remote control is less important than the password.
+- **Sessions.** 256-bit random tokens in memory only (a restart or a password change logs
+  everyone out), 12 h idle timeout, max 32. Cookie `torrente_session`: HttpOnly,
+  SameSite=Strict, Path=/ (no `Secure`: I2P addresses are spoken as plain http and the
+  tunnel is end-to-end encrypted). Session and CSRF tokens are compared in constant time
+  with `subtle` (RustCrypto, tiny, no deps) — chosen over a hand-written comparison.
+- **CSRF.** Every state-changing request is a POST with a per-session CSRF token in a hidden
+  field, on top of SameSite=Strict.
+- **Pages.** Plain HTML forms, no JavaScript, no external resources: works in phone I2P
+  browsers and allows the strictest CSP (`default-src 'none'; style-src 'self';
+  form-action 'self'; frame-ancestors 'none'; base-uri 'none'`). Headers also set
+  `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options:
+  DENY`, `Cache-Control: no-store`. Every network-supplied value (torrent names, paths,
+  verdicts, errors) is HTML-escaped; control characters are replaced.
+- **Scope.** Torrent list, add (magnet or `.i2p` link), pause/resume/remove, global limits,
+  quarantine (keep/delete; release needs an explicit confirmation checkbox). Settings that
+  weaken privacy (tunnel profile, identity, online scanners, Tor) are deliberately not
+  exposed remotely.
+- Discarded: a JSON API + SPA (needs JavaScript, larger attack surface); HTTP Basic auth
+  (no logout, credentials on every request, no CSRF protection); exposing the service on
+  localhost for a local I2P proxy (would be reachable by any local process and any other
+  network path).
