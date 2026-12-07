@@ -31,6 +31,14 @@ use crate::torrents;
 use crate::web::{HostConnector, SamWeb};
 
 mod automation;
+mod remote;
+
+/// Remote-control state shared with `service/remote.rs`.
+struct RemoteRuntime {
+    handler: Mutex<Option<Arc<dyn crate::remote::RemoteHandler>>>,
+    address: Mutex<Option<String>>,
+    restart: watch::Sender<u64>,
+}
 
 const IDENTITY_KEY: &str = "identity.private_key";
 const DHT_NODES_KEY: &str = "dht.nodes";
@@ -90,6 +98,9 @@ pub struct Service {
     web_override: Option<Arc<dyn HostConnector>>,
     rss: automation::RssRuntime,
     sched: automation::SchedRuntime,
+    /// SAM endpoint of the live main session (`None` = kill switch).
+    live_sam: Mutex<Option<SamConfig>>,
+    remote: RemoteRuntime,
 }
 
 impl std::fmt::Debug for Service {
@@ -193,10 +204,17 @@ impl Service {
             web_override: opts.web.map(|w| w.0),
             rss: automation::RssRuntime::default(),
             sched: automation::SchedRuntime::default(),
+            live_sam: Mutex::new(None),
+            remote: RemoteRuntime {
+                handler: Mutex::new(None),
+                address: Mutex::new(None),
+                restart: watch::channel(0).0,
+            },
         });
         *svc.sched.user_limits.lock().expect("sched") = (down, up);
         tokio::spawn(svc.clone().supervise());
         svc.spawn_automation();
+        tokio::spawn(svc.clone().remote_loop());
         Ok(svc)
     }
 
@@ -425,6 +443,7 @@ impl Service {
                 .set_transport(SamTransport::new(session.clone(), 4));
             self.web
                 .enable(sam.clone(), tunnel_settings(&self.config()));
+            *self.live_sam.lock().expect("sam") = Some(sam.clone());
             if session.is_primary() {
                 self.start_datagrams(&session).await;
             }
@@ -443,6 +462,7 @@ impl Service {
             };
             // Kill switch: no transport until a new session exists.
             self.engine.set_transport(OfflineTransport::new());
+            *self.live_sam.lock().expect("sam") = None;
             self.web.disable().await;
             self.save_dht_nodes();
             self.engine.set_dht(None);
@@ -648,6 +668,7 @@ impl Api for Service {
                 .then(|| self.tor.status().to_string()),
             session_uptime_secs: info.since.map(|t| t.elapsed().as_secs()),
             schedule: self.schedule_label(),
+            remote: self.remote_address(),
         })
     }
 
@@ -868,6 +889,10 @@ impl Api for Service {
             config: self.config().scheduler,
             active: self.desired_schedule().1,
         })
+    }
+
+    async fn set_remote(&self, change: crate::remote::RemoteChange) -> ApiResult<()> {
+        self.change_remote(change).await
     }
 
     async fn set_schedule(&self, config: crate::api::Scheduler) -> ApiResult<()> {

@@ -607,6 +607,19 @@ impl Config {
                 )));
             }
         }
+        if self.remote.enabled && self.remote.password_hash.is_none() {
+            return Err(ConfigError::Invalid(
+                "remote control needs a password: torrente remote set-password".into(),
+            ));
+        }
+        if let Some(h) = &self.remote.password_hash {
+            if !h.starts_with("$argon2id$") {
+                return Err(ConfigError::Invalid(
+                    "remote.password_hash must be an Argon2id hash (set it with torrente remote set-password)"
+                        .into(),
+                ));
+            }
+        }
         if let Some(m) = &self.update.i2p_mirror {
             if !is_i2p_url(m) {
                 return Err(ConfigError::Invalid(

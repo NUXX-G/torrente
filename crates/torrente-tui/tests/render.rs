@@ -68,6 +68,7 @@ impl Api for Fake {
             tor: Some("off".into()),
             session_uptime_secs: None,
             schedule: None,
+            remote: None,
         })
     }
     async fn list(&self) -> ApiResult<Vec<TorrentInfo>> {

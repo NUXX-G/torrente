@@ -9,6 +9,7 @@ pub mod fsutil;
 pub mod ipc;
 pub mod paths;
 pub mod quarantine;
+pub mod remote;
 pub mod scanning;
 pub mod scheduler;
 pub mod search;

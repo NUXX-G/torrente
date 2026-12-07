@@ -15,8 +15,8 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 
 use crate::api::{
     AddRequest, Api, ApiError, ApiResult, Detail, FeedStatus, Priority, PrivacyChange,
-    QuarantineAction, QuarantineItem, RssFeed, ScheduleStatus, Scheduler, SearchOutcome, Status,
-    TorrentInfo,
+    QuarantineAction, QuarantineItem, RemoteChange, RssFeed, ScheduleStatus, Scheduler,
+    SearchOutcome, Status, TorrentInfo,
 };
 use crate::fsutil::write_private;
 use crate::paths::Paths;
@@ -85,6 +85,9 @@ pub enum Request {
     Schedule,
     SetSchedule {
         config: Scheduler,
+    },
+    SetRemote {
+        change: RemoteChange,
     },
     SetGlobalLimits {
         down: u64,
@@ -179,6 +182,7 @@ async fn dispatch(api: &dyn Api, req: Request) -> Reply {
         Request::RssCheck { url } => api.rss_check(url).await.map(ok),
         Request::Schedule => api.schedule().await.map(ok),
         Request::SetSchedule { config } => api.set_schedule(config).await.map(ok),
+        Request::SetRemote { change } => api.set_remote(change).await.map(ok),
         Request::Shutdown => api.shutdown().await.map(ok),
     };
     r.unwrap_or_else(|e| Reply::Err(e.0))
@@ -472,6 +476,9 @@ impl Api for IpcClient {
     async fn set_schedule(&self, config: Scheduler) -> ApiResult<()> {
         self.call_as(Request::SetSchedule { config }).await
     }
+    async fn set_remote(&self, change: RemoteChange) -> ApiResult<()> {
+        self.call_as(Request::SetRemote { change }).await
+    }
     async fn set_torrent_limits(&self, id: &str, down: u64, up: u64) -> ApiResult<()> {
         self.call_as(Request::SetTorrentLimits {
             id: id.into(),
@@ -527,6 +534,7 @@ mod tests {
                 tor: None,
                 session_uptime_secs: None,
                 schedule: None,
+                remote: None,
             })
         }
         async fn list(&self) -> ApiResult<Vec<TorrentInfo>> {

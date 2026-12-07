@@ -6611,6 +6611,7 @@ dependencies = [
  "tokio",
  "torrente-core",
  "torrente-i2pd",
+ "torrente-remote",
  "torrente-sam",
  "torrente-scan",
  "torrente-tui",
@@ -6700,6 +6701,20 @@ dependencies = [
 [[package]]
 name = "torrente-remote"
 version = "0.1.0"
+dependencies = [
+ "argon2",
+ "async-trait",
+ "data-encoding",
+ "rand 0.9.5",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "torrente-bt",
+ "torrente-core",
+ "torrente-http",
+ "torrente-sam",
+ "url",
+]
 
 [[package]]
 name = "torrente-sam"

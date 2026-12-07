@@ -28,6 +28,7 @@ torrente-i2pd = { path = "crates/torrente-i2pd" }
 torrente-http = { path = "crates/torrente-http" }
 torrente-bt = { path = "crates/torrente-bt" }
 torrente-scan = { path = "crates/torrente-scan" }
+torrente-remote = { path = "crates/torrente-remote" }
 torrente-tor = { path = "crates/torrente-tor" }
 torrente-core = { path = "crates/torrente-core" }
 torrente-tui = { path = "crates/torrente-tui" }
@@ -54,6 +55,7 @@ url = "2"
 directories = "6"
 redb = "2"
 argon2 = "0.5"
+subtle = "2"
 chacha20poly1305 = "0.10"
 zeroize = { version = "1", features = ["derive"] }
 hmac = "0.12"

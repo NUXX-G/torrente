@@ -113,6 +113,11 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Remote control over I2P (off by default): show, set-password, enable, disable…
+    Remote {
+        #[command(subcommand)]
+        action: Option<RemoteCmd>,
+    },
     /// Diagnose the installation and the I2P connection.
     Doctor,
     /// Check for a new version (manual; never automatic).
@@ -194,6 +199,25 @@ pub enum ScheduleCmd {
     Remove { number: usize },
     /// Remove every rule.
     Clear,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum RemoteCmd {
+    /// Address and settings.
+    Show,
+    /// Choose the password (Argon2id; asked twice, never echoed). Logs everyone out.
+    SetPassword,
+    /// Serve the remote control as an I2P service (needs a password).
+    Enable,
+    /// Stop serving it.
+    Disable,
+    /// Keep the same .b32.i2p address across restarts ("on") or a new one each time ("off").
+    KeepAddress {
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
+    /// Throw away the current address and create a new one.
+    NewAddress,
 }
 
 #[derive(Subcommand, Debug)]
@@ -312,6 +336,15 @@ async fn start_service(
     .await??;
     opts.sealer = sealer.map(|s| s as Arc<dyn service::SealerDebug>);
     let svc = Service::start(paths.clone(), cfg.clone(), opts).await?;
+    // Remote control: served only when enabled, with a password, over its own I2P address.
+    let weak = Arc::downgrade(&svc);
+    let hash: torrente_remote::HashSource =
+        Arc::new(move || weak.upgrade()?.config().remote.password_hash);
+    svc.set_remote_handler(Arc::new(torrente_remote::Remote::new(
+        svc.clone(),
+        hash,
+        cfg.remote.max_attempts,
+    )));
     let server = ipc::serve(svc.clone(), paths).await?;
     Ok((svc, server))
 }
@@ -374,6 +407,10 @@ async fn run(cli: Cli) -> Result<()> {
             cli::scan(&paths, cfg, action).await?;
         }
         Some(Command::Apikey { action }) => cli::apikey(action)?,
+        Some(Command::Remote { action }) => {
+            let (paths, cfg) = load()?;
+            cli::remote(&paths, cfg, action.as_ref()).await?;
+        }
         Some(cmd) => {
             let (paths, _) = load()?;
             let client = IpcClient::connect(&paths).map_err(|_| cli::not_running())?;

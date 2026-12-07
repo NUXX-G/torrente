@@ -6,5 +6,21 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+description = "Remote control for Torrente, served only as an I2P service"
 
 [dependencies]
+torrente-core.workspace = true
+torrente-bt.workspace = true
+torrente-http.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+argon2.workspace = true
+subtle.workspace = true
+rand.workspace = true
+data-encoding.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+tempfile.workspace = true
+torrente-sam.workspace = true

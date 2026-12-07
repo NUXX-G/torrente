@@ -269,3 +269,5 @@
 "day.6" = "sáb"
 "day.7" = "dom"
 "hint.other" = "F1-F6 pantallas · ? ayuda · q salir"
+"settings.remote" = "Control remoto"
+"settings.remote_help" = "Solo dentro de I2P, en su propia dirección y con contraseña: torrente remote set-password y luego torrente remote enable."

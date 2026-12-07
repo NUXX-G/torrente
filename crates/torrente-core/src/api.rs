@@ -376,11 +376,15 @@ pub struct Status {
     /// The schedule rule in force, e.g. "paused" or "limit 100/20 KiB/s".
     #[serde(default)]
     pub schedule: Option<String>,
+    /// `.b32.i2p` address of the remote control while it is served.
+    #[serde(default)]
+    pub remote: Option<String>,
 }
 
 pub use crate::config::{RssFeed, RssRule, ScheduleAction, ScheduleRule, Scheduler};
 pub use crate::feed::FeedItem;
 pub use crate::quarantine::Action as QuarantineAction;
+pub use crate::remote::RemoteChange;
 pub use crate::search::{SearchOutcome, SearchResult};
 
 /// An RSS feed and what the last checks found.
@@ -550,6 +554,10 @@ pub trait Api: Send + Sync {
     }
     /// Checks one feed (or all of them) now.
     async fn rss_check(&self, _url: Option<String>) -> ApiResult<()> {
+        Err(ApiError::new("not supported"))
+    }
+    /// Enables/disables remote control, sets its password hash or address mode.
+    async fn set_remote(&self, _change: RemoteChange) -> ApiResult<()> {
         Err(ApiError::new("not supported"))
     }
     async fn schedule(&self) -> ApiResult<ScheduleStatus> {

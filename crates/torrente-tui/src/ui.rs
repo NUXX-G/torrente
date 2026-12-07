@@ -293,6 +293,19 @@ fn settings_screen(f: &mut Frame, app: &App, area: Rect) {
             }
         }
     }
+    if let Some(st) = &app.status {
+        lines.push(Line::from(vec![
+            label("settings.remote"),
+            match &st.remote {
+                Some(a) => Span::styled(format!("http://{a}/"), t.style(t.ok)),
+                None => Span::styled(app.t("settings.off").to_owned(), t.style(t.dim)),
+            },
+        ]));
+        lines.push(Line::styled(
+            format!("  {}", app.t("settings.remote_help")),
+            t.style(t.dim),
+        ));
+    }
     lines.push(Line::raw(""));
     lines.push(Line::styled(app.t("settings.speed").to_owned(), t.title()));
     for k in [

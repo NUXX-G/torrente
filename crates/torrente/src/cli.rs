@@ -6,7 +6,7 @@ use anyhow::{anyhow, bail, Result};
 use torrente_core::api::{clean, AddRequest, AddSource, Api, TorrentInfo};
 use torrente_core::{Config, Paths};
 
-use crate::{ApikeyCmd, Command, QuarantineCmd, RssCmd, ScanCmd, ScheduleCmd};
+use crate::{ApikeyCmd, Command, QuarantineCmd, RemoteCmd, RssCmd, ScanCmd, ScheduleCmd};
 use torrente_core::api::{QuarantineAction, QuarantineItem};
 use torrente_core::scanning;
 use torrente_scan::online::Service;
@@ -198,6 +198,7 @@ pub async fn command(api: &dyn Api, cmd: &Command) -> Result<()> {
         | Command::Doctor
         | Command::Update
         | Command::Scan { .. }
+        | Command::Remote { .. }
         | Command::Apikey { .. } => unreachable!(),
     }
     Ok(())
@@ -740,6 +741,131 @@ pub async fn doctor(paths: &Paths, cfg: &Config, sam: Option<SocketAddr>) {
             );
         }
     }
+}
+
+/// `torrente remote`: talks to the running instance, or edits the configuration.
+pub async fn remote(paths: &Paths, mut cfg: Config, action: Option<&RemoteCmd>) -> Result<()> {
+    use torrente_core::api::RemoteChange;
+    let running = match torrente_core::ipc::IpcClient::connect(paths) {
+        Ok(c) if c.status().await.is_ok() => Some(c),
+        _ => None,
+    };
+    let change = match action {
+        None | Some(RemoteCmd::Show) => {
+            let address = match &running {
+                Some(c) => c.status().await.ok().and_then(|s| s.remote),
+                None => None,
+            };
+            println!(
+                "Remote control  {}",
+                if cfg.remote.enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                }
+            );
+            println!(
+                "Password        {}",
+                if cfg.remote.password_hash.is_some() {
+                    "set (Argon2id)"
+                } else {
+                    "not set — torrente remote set-password"
+                }
+            );
+            println!(
+                "Address         {}",
+                if cfg.remote.persistent_address {
+                    "kept across restarts"
+                } else {
+                    "new on every start"
+                }
+            );
+            match (address, cfg.remote.enabled, &running) {
+                (Some(a), _, _) => {
+                    println!("\nOpen http://{a}/ in an I2P browser (phone or desktop).")
+                }
+                (None, true, Some(_)) => {
+                    println!("\nStarting: the address appears once I2P is connected.")
+                }
+                (None, true, None) => println!("\nStart Torrente to serve it."),
+                _ => {}
+            }
+            println!(
+                "Failed logins: {} per client, {} in total, per 15 minutes.",
+                cfg.remote.max_attempts.clamp(1, 100),
+                cfg.remote.max_attempts.clamp(1, 100) * 4
+            );
+            return Ok(());
+        }
+        Some(RemoteCmd::SetPassword) => {
+            println!(
+                "At least {} characters. Several random words are easy to type on a phone and \
+                 hard to guess.",
+                torrente_remote::auth::MIN_PASSWORD_CHARS
+            );
+            let pw = rpassword::prompt_password("New remote password: ")?;
+            if let Some(why) = torrente_remote::auth::weak(&pw) {
+                bail!("{why}");
+            }
+            let again = rpassword::prompt_password("Repeat it: ")?;
+            if again != pw {
+                bail!("the passwords do not match");
+            }
+            let hash = tokio::task::spawn_blocking(move || torrente_remote::auth::hash(&pw))
+                .await?
+                .map_err(|e| anyhow!(e))?;
+            RemoteChange {
+                password_hash: Some(hash),
+                ..RemoteChange::default()
+            }
+        }
+        Some(RemoteCmd::Enable) => {
+            if cfg.remote.password_hash.is_none() {
+                bail!("set a password first: torrente remote set-password");
+            }
+            println!(
+                "The remote control is served only inside I2P, at an address of its own (never \
+                 on your IP or local network). Whoever knows that address AND the password can \
+                 control Torrente."
+            );
+            RemoteChange {
+                enabled: Some(true),
+                ..RemoteChange::default()
+            }
+        }
+        Some(RemoteCmd::Disable) => RemoteChange {
+            enabled: Some(false),
+            ..RemoteChange::default()
+        },
+        Some(RemoteCmd::KeepAddress { state }) => RemoteChange {
+            persistent_address: Some(state == "on"),
+            ..RemoteChange::default()
+        },
+        Some(RemoteCmd::NewAddress) => RemoteChange {
+            regenerate_address: true,
+            ..RemoteChange::default()
+        },
+    };
+    match running {
+        Some(c) => c.set_remote(change).await?,
+        None => {
+            if change.regenerate_address {
+                bail!("start Torrente (`torrente daemon`) and run this again");
+            }
+            if let Some(e) = change.enabled {
+                cfg.remote.enabled = e;
+            }
+            if let Some(h) = change.password_hash {
+                cfg.remote.password_hash = Some(h);
+            }
+            if let Some(p) = change.persistent_address {
+                cfg.remote.persistent_address = p;
+            }
+            cfg.save(&paths.config_file())?;
+        }
+    }
+    println!("Saved.");
+    Ok(())
 }
 
 pub fn update() {
