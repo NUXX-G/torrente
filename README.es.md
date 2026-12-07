@@ -57,39 +57,39 @@ hasta que se ha comprobado si contiene malware.
 
 ## Características
 
-- 🕶️ **Solo I2P.** Cada conexión con un peer, cada announce a un tracker y cada mensaje de
+-  **Solo I2P.** Cada conexión con un peer, cada announce a un tracker y cada mensaje de
   la DHT pasa por el puente SAM del router I2P. Los trackers que no son `.i2p` se ignoran,
   los peers IPv4/IPv6 se rechazan y nunca se hace una consulta DNS de internet.
-- 🛑 **Kill switch siempre activo.** Si el router o la sesión SAM se caen, todo el tráfico
+-  **Kill switch siempre activo.** Si el router o la sesión SAM se caen, todo el tráfico
   se detiene al instante y solo se reanuda cuando la sesión vuelve. No se puede desactivar.
-- 🧳 **Todo incluido.** El router I2P viene con Torrente. También puedes usar tu propio i2pd
+-  **Todo incluido.** El router I2P viene con Torrente. También puedes usar tu propio i2pd
   o Java I2P.
-- 🧪 **Cuarentena para las descargas.** Los archivos terminados se comprueban antes de
+-  **Cuarentena para las descargas.** Los archivos terminados se comprueban antes de
   llegar a tu carpeta: tipo de archivo (ejecutables disfrazados, dobles extensiones,
   contenido que no corresponde al nombre), ClamAV si está instalado y consultas online
   opcionales que envían **solo los hashes**, por Tor. Torrente nunca abre ni ejecuta lo que
   descarga.
-- 🧅 **Perfiles de túnel.** *Máximo anonimato* (3 saltos) es el perfil por defecto. Hay
+-  **Perfiles de túnel.** *Máximo anonimato* (3 saltos) es el perfil por defecto. Hay
   también *Equilibrado* y *Rápido*, y Torrente te avisa de lo que pierdes con ellos.
-- 👤 **Identidad a tu elección.** Por defecto tienes una dirección I2P nueva en cada
+-  **Identidad a tu elección.** Por defecto tienes una dirección I2P nueva en cada
   arranque, así que tus sesiones no se pueden relacionar. Puedes elegir una identidad
   persistente para compartir a largo plazo.
-- 🔒 **Privacidad local.** Sin logs por defecto. El estado local (lista de torrents,
+-  **Privacidad local.** Sin logs por defecto. El estado local (lista de torrents,
   identidad, caché de análisis) se puede cifrar con contraseña (Argon2id +
   XChaCha20-Poly1305).
-- ⚡ **Pensado para la alta latencia.** Peticiones en cadena y tiempos de espera adaptativos,
+-  **Pensado para la alta latencia.** Peticiones en cadena y tiempos de espera adaptativos,
   "rarest first" y endgame, una sesión SAM de larga duración, announces UDP y la DHT de
   I2P, para sacar toda la velocidad que permiten los túneles.
-- 🧲 **Cliente completo.** Enlaces magnet, archivos `.torrent`, PEX, la DHT de I2P,
+-  **Cliente completo.** Enlaces magnet, archivos `.torrent`, PEX, la DHT de I2P,
   prioridades de archivo, descarga secuencial, cola, límites de ratio y de tiempo
   compartiendo, límites de velocidad globales y por torrent, y creación de torrents.
-- 📰 **Automatización.** Feeds RSS `.i2p` con reglas de descarga, búsqueda en fuentes
+-  **Automatización.** Feeds RSS `.i2p` con reglas de descarga, búsqueda en fuentes
   `.i2p` y un programador de límites de velocidad y pausas por día y hora.
-- 📱 **Control remoto por I2P** (desactivado por defecto). Páginas web sencillas sin
+-  **Control remoto por I2P** (desactivado por defecto). Páginas web sencillas sin
   JavaScript, servidas en su propia dirección I2P y protegidas con contraseña.
-- 🖥️ **Interfaz de terminal** en español e inglés, con ratón, teclas de vim y modo ASCII,
+-  **Interfaz de terminal** en español e inglés, con ratón, teclas de vim y modo ASCII,
   además de subcomandos para scripts (`torrente add`, `list`, `status --json`…).
-- 🚫 **Cero telemetría.** Torrente nunca busca actualizaciones por su cuenta. `torrente
+-  **Cero telemetría.** Torrente nunca busca actualizaciones por su cuenta. `torrente
   update` solo se ejecuta cuando tú lo pides, va por Tor y verifica una firma antes de
   reemplazar nada.
 
