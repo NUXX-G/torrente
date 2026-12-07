@@ -377,3 +377,47 @@ each section.
   (no logout, credentials on every request, no CSRF protection); exposing the service on
   localhost for a local I2P proxy (would be reachable by any local process and any other
   network path).
+
+## First start, doctor and update (phase 11)
+
+- **First-start assistant** (`torrente-tui::wizard`): runs before the service starts, only
+  in the interactive mode, and saves nothing if the user quits (Ctrl+C) — the next start
+  shows it again. Steps: language, four lines on how Torrente protects privacy, router
+  (bundled i2pd if found, a router already answering SAM on 7656 if any, or "later"),
+  download folder (absolute path, created on accept), tunnel profile (Max preselected; Fast
+  shows its warning). `torrente setup` reruns it. Detecting a router is local only
+  (filesystem lookup + a SAM HELLO to 127.0.0.1). `torrente daemon` never shows it: it uses
+  the configuration as is (defaults = maximum privacy).
+- **Doctor** (`crates/torrente/src/doctor.rs`): read-only and local — it creates nothing
+  (writability is probed with a temporary file in the nearest existing folder) and never
+  connects outside this computer. Checks configuration (also when it does not parse: it
+  falls back to defaults and reports), folder/file permissions (Unix modes), download and
+  quarantine folders, running instance and kill switch, bundled i2pd, SAM bridge (and a
+  port taken by something else), other router on 7656, tunnel profile, logs, ClamAV, online
+  lookups (missing keys, direct connections), remote control, update source. Each problem
+  prints the fix; exit status 1 when something is broken (scriptable).
+- **Update format.** A release carries `SHA256SUMS` and `SHA256SUMS.minisig`; the minisign
+  *trusted comment* is `torrente <version>`. minisign covers the trusted comment with its
+  global signature, so the version is authenticated: an attacker who controls the download
+  path cannot serve an old signed release as new (replay/downgrade) — anything not newer
+  than the running version is refused. Only prehashed (current) minisign signatures are
+  accepted. Binaries are plain files per target (`torrente-<target>[.exe]`,
+  `torrente-universal-apple-darwin`), checked against the signed SHA-256 before use.
+- **`minisign-verify`** (by minisign's author, no dependencies, `forbid(unsafe_code)`,
+  verifies the trusted comment) over `minisign` (signing too, more deps) and over writing
+  Ed25519 + BLAKE2b handling ourselves.
+- **Transport.** Tor by default (arti, HTTPS with the Mozilla roots, redirects followed only
+  over HTTPS to `github.com` / `*.githubusercontent.com`, at most 6). If `update.i2p_mirror`
+  is set, the files come from that `.i2p` site over I2P instead (needs a router on the SAM
+  port). There is no direct-connection option: an update check would reveal the IP and that
+  Torrente is installed.
+- **Replacing the binary.** Written next to the executable, flushed, renamed into place
+  (atomic on Unix). On Windows the running `.exe` is renamed aside first (allowed, unlike
+  overwriting) and deleted on a later start. Installs owned by a package manager (Homebrew,
+  Scoop, winget, cargo, /usr/bin, Nix) are left to it unless `--force`.
+- **Release key.** Generated with rsign2 (minisign-compatible); public key in
+  `update::RELEASE_PUBLIC_KEY` (id F31239790C0D0A25). The secret key is kept outside the
+  repository in the maintainer's profile (folder restricted to the user). Test fixtures use
+  a separate test key; a test asserts the release key does not verify them.
+- `torrente update` refuses to run while `REPOSITORY` still holds the `<USUARIO>`
+  placeholder.
