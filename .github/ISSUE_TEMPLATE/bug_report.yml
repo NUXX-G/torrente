@@ -1,0 +1,46 @@
+name: Bug report
+description: Something does not work as expected
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security or privacy problem** (IP leak, traffic outside I2P, quarantine bypass…)?
+        Do not report it here: see SECURITY.md.
+
+        Before posting logs, remove anything that identifies you: `.b32.i2p` addresses,
+        folder names, torrent names you do not want public.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `torrente --version`
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: System
+      options: [Linux, Windows, macOS (Apple Silicon), macOS (Intel), Other]
+    validations:
+      required: true
+  - type: dropdown
+    id: router
+    attributes:
+      label: I2P router
+      options: [Bundled i2pd, My own i2pd, Java I2P, Other]
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened and what you expected
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `torrente doctor`
+      render: text
