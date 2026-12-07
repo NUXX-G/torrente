@@ -18,7 +18,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.92"
 license = "MIT"
-repository = "https://github.com/<USUARIO>/torrente"
+repository = "https://github.com/NUXX-G/torrente"
 authors = ["Torrente contributors"]
 publish = false
 

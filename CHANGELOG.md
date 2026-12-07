@@ -38,5 +38,5 @@ First public release.
 - Leak test proving that no packet leaves outside the router's SAM bridge; fuzzing of every
   network parser.
 
-[Unreleased]: https://github.com/<USUARIO>/torrente/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/<USUARIO>/torrente/releases/tag/v0.1.0
+[Unreleased]: https://github.com/NUXX-G/torrente/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/NUXX-G/torrente/releases/tag/v0.1.0

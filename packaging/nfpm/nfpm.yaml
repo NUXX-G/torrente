@@ -6,14 +6,14 @@ platform: linux
 version: "@VERSION@"
 section: net
 priority: optional
-maintainer: "Torrente contributors <<USUARIO>@users.noreply.github.com>"
+maintainer: "Torrente contributors <174478715+NUXX-G@users.noreply.github.com>"
 description: |
   Private BitTorrent client that works only over I2P.
   All BitTorrent traffic goes through the I2P anonymous network (SAM bridge): no peer,
   tracker or third party learns your IP address. Includes a kill switch, quarantine with
   antimalware checks and the i2pd router.
 vendor: Torrente
-homepage: https://github.com/<USUARIO>/torrente
+homepage: https://github.com/NUXX-G/torrente
 license: MIT
 # Files are world-readable, never group-writable.
 umask: 0o022

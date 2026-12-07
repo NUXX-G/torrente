@@ -1,7 +1,7 @@
 {
     "version": "@VERSION@",
     "description": "Private BitTorrent client that works only over I2P",
-    "homepage": "https://github.com/<USUARIO>/torrente",
+    "homepage": "https://github.com/NUXX-G/torrente",
     "license": "MIT",
     "notes": [
         "Run 'torrente' to start: a short assistant sets everything up.",
@@ -9,19 +9,19 @@
     ],
     "architecture": {
         "64bit": {
-            "url": "https://github.com/<USUARIO>/torrente/releases/download/v@VERSION@/torrente-@VERSION@-x86_64-windows.zip",
+            "url": "https://github.com/NUXX-G/torrente/releases/download/v@VERSION@/torrente-@VERSION@-x86_64-windows.zip",
             "hash": "@SHA_WINDOWS_X86_64@",
             "extract_dir": "torrente-@VERSION@-x86_64-windows"
         }
     },
     "bin": "torrente.exe",
     "checkver": {
-        "github": "https://github.com/<USUARIO>/torrente"
+        "github": "https://github.com/NUXX-G/torrente"
     },
     "autoupdate": {
         "architecture": {
             "64bit": {
-                "url": "https://github.com/<USUARIO>/torrente/releases/download/v$version/torrente-$version-x86_64-windows.zip",
+                "url": "https://github.com/NUXX-G/torrente/releases/download/v$version/torrente-$version-x86_64-windows.zip",
                 "extract_dir": "torrente-$version-x86_64-windows"
             }
         },

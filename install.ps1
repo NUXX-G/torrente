@@ -1,9 +1,9 @@
 # Torrente installer for Windows (no administrator rights needed).
 #
-#   irm https://raw.githubusercontent.com/<USUARIO>/torrente/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/NUXX-G/torrente/main/install.ps1 | iex
 #
 # Or, to read it first (recommended):
-#   irm https://raw.githubusercontent.com/<USUARIO>/torrente/main/install.ps1 -OutFile install.ps1
+#   irm https://raw.githubusercontent.com/NUXX-G/torrente/main/install.ps1 -OutFile install.ps1
 #   notepad install.ps1; powershell -ExecutionPolicy Bypass -File install.ps1
 #
 # What it does: downloads the latest release from GitHub, verifies the minisign signature
@@ -15,7 +15,7 @@
 # Note: this download is a normal HTTPS connection to GitHub (it is not routed through Tor).
 # Environment: TORRENTE_INSTALL_DIR, TORRENTE_VERSION (e.g. 0.1.0).
 
-$TorrenteRepo = '<USUARIO>/torrente'
+$TorrenteRepo = 'NUXX-G/torrente'
 $TorrentePublicKey = 'RWQlCg0MeTkS8/GRjaS3JzuPogfw3xyeatJJ+Cr8oOG8cqc3M8SflDNu'
 
 $TorrenteVerifier = @'

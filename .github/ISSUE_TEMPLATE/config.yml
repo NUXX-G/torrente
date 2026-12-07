@@ -1,5 +1,5 @@
 blank_issues_enabled: false
 contact_links:
   - name: Report a security or privacy vulnerability (private)
-    url: https://github.com/<USUARIO>/torrente/security/advisories/new
+    url: https://github.com/NUXX-G/torrente/security/advisories/new
     about: Never report vulnerabilities in public issues.

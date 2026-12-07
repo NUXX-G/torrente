@@ -5,8 +5,8 @@ Torrente protects people's privacy, so we take reports seriously and handle them
 ## Reporting a vulnerability
 
 **Do not open a public issue.** Use GitHub's private vulnerability reporting:
-*Security → Report a vulnerability* on https://github.com/<USUARIO>/torrente
-(direct link: `https://github.com/<USUARIO>/torrente/security/advisories/new`).
+*Security → Report a vulnerability* on https://github.com/NUXX-G/torrente
+(direct link: `https://github.com/NUXX-G/torrente/security/advisories/new`).
 
 Please include the version (`torrente --version`), the platform, what an attacker can do
 and how to reproduce it. If you prefer, describe the issue without a working exploit.

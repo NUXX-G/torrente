@@ -1,23 +1,23 @@
-# Homebrew formula for the tap <USUARIO>/homebrew-torrente (generated for each release by
+# Homebrew formula for the tap NUXX-G/homebrew-torrente (generated for each release by
 # scripts/package-manifests.js; @...@ fields are filled from the signed SHA256SUMS).
 class Torrente < Formula
   desc "Private BitTorrent client that works only over I2P"
-  homepage "https://github.com/<USUARIO>/torrente"
+  homepage "https://github.com/NUXX-G/torrente"
   version "@VERSION@"
   license "MIT"
 
   on_macos do
-    url "https://github.com/<USUARIO>/torrente/releases/download/v@VERSION@/torrente-@VERSION@-macos-universal.tar.gz"
+    url "https://github.com/NUXX-G/torrente/releases/download/v@VERSION@/torrente-@VERSION@-macos-universal.tar.gz"
     sha256 "@SHA_MACOS@"
   end
 
   on_linux do
     on_intel do
-      url "https://github.com/<USUARIO>/torrente/releases/download/v@VERSION@/torrente-@VERSION@-x86_64-linux.tar.gz"
+      url "https://github.com/NUXX-G/torrente/releases/download/v@VERSION@/torrente-@VERSION@-x86_64-linux.tar.gz"
       sha256 "@SHA_LINUX_X86_64@"
     end
     on_arm do
-      url "https://github.com/<USUARIO>/torrente/releases/download/v@VERSION@/torrente-@VERSION@-aarch64-linux.tar.gz"
+      url "https://github.com/NUXX-G/torrente/releases/download/v@VERSION@/torrente-@VERSION@-aarch64-linux.tar.gz"
       sha256 "@SHA_LINUX_AARCH64@"
     end
   end

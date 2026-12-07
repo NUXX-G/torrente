@@ -3,11 +3,11 @@ PackageIdentifier: Torrente.Torrente
 PackageVersion: "@VERSION@"
 PackageLocale: en-US
 Publisher: Torrente contributors
-PublisherUrl: https://github.com/<USUARIO>
+PublisherUrl: https://github.com/NUXX-G
 PackageName: Torrente
-PackageUrl: https://github.com/<USUARIO>/torrente
+PackageUrl: https://github.com/NUXX-G/torrente
 License: MIT
-LicenseUrl: https://github.com/<USUARIO>/torrente/blob/main/LICENSE
+LicenseUrl: https://github.com/NUXX-G/torrente/blob/main/LICENSE
 ShortDescription: Private BitTorrent client that works only over I2P
 Description: |-
   Terminal BitTorrent client that works exclusively over the I2P anonymous network, so no
@@ -20,6 +20,6 @@ Tags:
   - privacy
   - torrent
   - tui
-ReleaseNotesUrl: https://github.com/<USUARIO>/torrente/releases/tag/v@VERSION@
+ReleaseNotesUrl: https://github.com/NUXX-G/torrente/releases/tag/v@VERSION@
 ManifestType: defaultLocale
 ManifestVersion: 1.6.0

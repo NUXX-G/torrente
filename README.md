@@ -12,8 +12,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/<USUARIO>/torrente/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/<USUARIO>/torrente/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="https://github.com/<USUARIO>/torrente/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/<USUARIO>/torrente?sort=semver&color=e8873a"></a>
+  <a href="https://github.com/NUXX-G/torrente/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/NUXX-G/torrente/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://github.com/NUXX-G/torrente/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/NUXX-G/torrente?sort=semver&color=e8873a"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <img alt="Platforms: Linux, Windows, macOS" src="https://img.shields.io/badge/platforms-Linux%20%7C%20Windows%20%7C%20macOS-555">
   <img alt="Written in Rust" src="https://img.shields.io/badge/rust-1.92%2B-b7410e?logo=rust">
@@ -117,7 +117,7 @@ anything. They need no administrator rights and change nothing else on your syst
 ### Linux and macOS
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/<USUARIO>/torrente/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/NUXX-G/torrente/main/install.sh | sh
 ```
 
 This installs `torrente` in `~/.local/bin` and its I2P router in
@@ -127,7 +127,7 @@ This installs `torrente` in `~/.local/bin` and its I2P router in
 <summary>Prefer to read the script first? (recommended)</summary>
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/<USUARIO>/torrente/main/install.sh
+curl -fsSLO https://raw.githubusercontent.com/NUXX-G/torrente/main/install.sh
 less install.sh
 sh install.sh
 ```
@@ -136,7 +136,7 @@ sh install.sh
 ### Windows (PowerShell)
 
 ```powershell
-irm https://raw.githubusercontent.com/<USUARIO>/torrente/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/NUXX-G/torrente/main/install.ps1 | iex
 ```
 
 This installs to `%LOCALAPPDATA%\Programs\Torrente` and adds that folder to your user PATH.
@@ -145,7 +145,7 @@ This installs to `%LOCALAPPDATA%\Programs\Torrente` and adds that folder to your
 <summary>Prefer to read the script first? (recommended)</summary>
 
 ```powershell
-irm https://raw.githubusercontent.com/<USUARIO>/torrente/main/install.ps1 -OutFile install.ps1
+irm https://raw.githubusercontent.com/NUXX-G/torrente/main/install.ps1 -OutFile install.ps1
 notepad install.ps1
 powershell -ExecutionPolicy Bypass -File install.ps1
 ```
@@ -155,13 +155,13 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 
 | System | Command |
 |---|---|
-| macOS / Linux (Homebrew) | `brew install <USUARIO>/torrente/torrente` |
-| Windows (Scoop) | `scoop bucket add torrente https://github.com/<USUARIO>/scoop-torrente` then `scoop install torrente` |
+| macOS / Linux (Homebrew) | `brew install NUXX-G/torrente/torrente` |
+| Windows (Scoop) | `scoop bucket add torrente https://github.com/NUXX-G/scoop-torrente` then `scoop install torrente` |
 | Windows (winget) | `winget install Torrente.Torrente` |
-| Debian, Ubuntu | download `torrente_<version>_amd64.deb` (or `arm64`) from [Releases](https://github.com/<USUARIO>/torrente/releases), then `sudo apt install ./torrente_*.deb` |
-| Fedora, openSUSE | download the `.rpm` from [Releases](https://github.com/<USUARIO>/torrente/releases), then `sudo dnf install ./torrente-*.rpm` |
+| Debian, Ubuntu | download `torrente_<version>_amd64.deb` (or `arm64`) from [Releases](https://github.com/NUXX-G/torrente/releases), then `sudo apt install ./torrente_*.deb` |
+| Fedora, openSUSE | download the `.rpm` from [Releases](https://github.com/NUXX-G/torrente/releases), then `sudo dnf install ./torrente-*.rpm` |
 | Arch Linux (AUR) | `yay -S torrente-bin` |
-| Rust (cargo) | `cargo install --locked --git https://github.com/<USUARIO>/torrente torrente` |
+| Rust (cargo) | `cargo install --locked --git https://github.com/NUXX-G/torrente torrente` |
 
 > With `cargo install` you get only the `torrente` binary. You also need an I2P router:
 > install i2pd from your system's packages, or turn on SAM in Java I2P. The assistant
@@ -171,7 +171,7 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 
 If you download a release by hand, check it before running it. You need `SHA256SUMS`,
 `SHA256SUMS.minisig` and your archive from the
-[release page](https://github.com/<USUARIO>/torrente/releases):
+[release page](https://github.com/NUXX-G/torrente/releases):
 
 ```sh
 minisign -Vm SHA256SUMS -P RWQlCg0MeTkS8/GRjaS3JzuPogfw3xyeatJJ+Cr8oOG8cqc3M8SflDNu
@@ -396,7 +396,7 @@ You need Rust 1.92 or newer. On Linux you also need `libdbus-1-dev` and `pkg-con
 system keyring).
 
 ```sh
-git clone https://github.com/<USUARIO>/torrente
+git clone https://github.com/NUXX-G/torrente
 cd torrente
 cargo build --release -p torrente
 ./target/release/torrente --version

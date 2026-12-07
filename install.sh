@@ -1,10 +1,10 @@
 #!/bin/sh
 # Torrente installer for Linux and macOS.
 #
-#   curl -fsSL https://raw.githubusercontent.com/<USUARIO>/torrente/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/NUXX-G/torrente/main/install.sh | sh
 #
 # Or, to read it first (recommended):
-#   curl -fsSLO https://raw.githubusercontent.com/<USUARIO>/torrente/main/install.sh
+#   curl -fsSLO https://raw.githubusercontent.com/NUXX-G/torrente/main/install.sh
 #   less install.sh && sh install.sh
 #
 # What it does: downloads the latest release for this system from GitHub, verifies the
@@ -19,7 +19,7 @@
 # Environment: TORRENTE_INSTALL_DIR (default ~/.local/bin), TORRENTE_VERSION (e.g. 0.1.0).
 set -eu
 
-REPO="<USUARIO>/torrente"
+REPO="NUXX-G/torrente"
 PUBLIC_KEY="RWQlCg0MeTkS8/GRjaS3JzuPogfw3xyeatJJ+Cr8oOG8cqc3M8SflDNu"
 DEST=${TORRENTE_INSTALL_DIR:-$HOME/.local/bin}
 

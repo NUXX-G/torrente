@@ -8,7 +8,7 @@ NestedInstallerFiles:
     PortableCommandAlias: torrente
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/<USUARIO>/torrente/releases/download/v@VERSION@/torrente-@VERSION@-x86_64-windows.zip
+    InstallerUrl: https://github.com/NUXX-G/torrente/releases/download/v@VERSION@/torrente-@VERSION@-x86_64-windows.zip
     InstallerSha256: "@SHA_WINDOWS_X86_64_UPPER@"
 ManifestType: installer
 ManifestVersion: 1.6.0

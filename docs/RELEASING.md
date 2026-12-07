@@ -3,16 +3,12 @@
 Releases are built by GitHub Actions and **signed offline**: the minisign secret key never
 reaches GitHub.
 
-## 0. Once: the repository address
+## 0. Forks
 
-The sources use the placeholder `<USUARIO>/torrente`. Before the first release replace it
-everywhere with the real `owner/name`:
-
-```sh
-sh scripts/set-repository.sh owner/torrente
-```
-
-`torrente update` and the install scripts refuse to run while the placeholder is there.
+The repository address (`NUXX-G/torrente`) appears in `Cargo.toml`, the README files, the
+install scripts, the packaging manifests and the update URLs. A fork can switch all of
+them with `sh scripts/set-repository.sh owner/name` (edit the script's search pattern to
+the current address first).
 
 ## 1. Prepare
 
