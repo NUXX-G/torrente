@@ -102,8 +102,21 @@ fn writable(r: &mut Report, what: &str, dir: &Path) {
         );
         return;
     };
-    let probe = base.join(format!(".torrente-doctor-{}", std::process::id()));
-    let res = std::fs::write(&probe, b"").and_then(|_| std::fs::remove_file(&probe));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let probe = base.join(format!(".torrente-doctor-{}-{nanos:x}", std::process::id()));
+    // create_new: fails if anything (a symlink included) already sits at that name, so the
+    // probe can never be redirected to overwrite another file.
+    let res = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .and_then(|f| {
+            drop(f);
+            std::fs::remove_file(&probe)
+        });
     let note = if base == dir {
         ""
     } else {
