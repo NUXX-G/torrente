@@ -157,10 +157,10 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 |---|---|
 | macOS / Linux (Homebrew) | `brew install NUXX-G/torrente/torrente` |
 | Windows (Scoop) | `scoop bucket add torrente https://github.com/NUXX-G/scoop-torrente` then `scoop install torrente` |
-| Windows (winget) | `winget install Torrente.Torrente` |
+| Windows (winget) | `winget install Torrente.Torrente` (pending review in winget-pkgs; until then use Scoop or the install script) |
 | Debian, Ubuntu | download `torrente_<version>_amd64.deb` (or `arm64`) from [Releases](https://github.com/NUXX-G/torrente/releases), then `sudo apt install ./torrente_*.deb` |
 | Fedora, openSUSE | download the `.rpm` from [Releases](https://github.com/NUXX-G/torrente/releases), then `sudo dnf install ./torrente-*.rpm` |
-| Arch Linux (AUR) | `yay -S torrente-bin` |
+| Arch Linux (AUR) | `torrente-bin`, coming soon (AUR registration is paused); until then use the install script |
 | Rust (cargo) | `cargo install --locked --git https://github.com/NUXX-G/torrente torrente` |
 
 > With `cargo install` you get only the `torrente` binary. You also need an I2P router:
