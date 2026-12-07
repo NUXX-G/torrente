@@ -3,12 +3,18 @@
 class Torrente < Formula
   desc "Private BitTorrent client that works only over I2P"
   homepage "https://github.com/NUXX-G/torrente"
-  version "@VERSION@"
   license "MIT"
 
+  # One universal archive serves both Mac architectures.
   on_macos do
-    url "https://github.com/NUXX-G/torrente/releases/download/v@VERSION@/torrente-@VERSION@-macos-universal.tar.gz"
-    sha256 "@SHA_MACOS@"
+    on_arm do
+      url "https://github.com/NUXX-G/torrente/releases/download/v@VERSION@/torrente-@VERSION@-macos-universal.tar.gz"
+      sha256 "@SHA_MACOS@"
+    end
+    on_intel do
+      url "https://github.com/NUXX-G/torrente/releases/download/v@VERSION@/torrente-@VERSION@-macos-universal.tar.gz"
+      sha256 "@SHA_MACOS@"
+    end
   end
 
   on_linux do
