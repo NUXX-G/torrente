@@ -69,7 +69,7 @@ jobs:
         timeout-minutes: 20
       - name: Leak test (no traffic outside SAM)
         if: hashFiles('scripts/leak-test.sh') != ''
-        run: sudo -E env "PATH=$PATH" scripts/leak-test.sh
+        run: sh scripts/leak-test.sh
         timeout-minutes: 20
 
   audit:
