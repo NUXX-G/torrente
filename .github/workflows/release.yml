@@ -1,0 +1,165 @@
+# Builds a release when a v* tag is pushed and uploads it as a DRAFT.
+#
+# The release is signed outside CI: the maintainer runs `scripts/sign-release.sh vX.Y.Z`,
+# which downloads SHA256SUMS, signs it with the minisign key kept offline, uploads the
+# signature and publishes the release. The signing key never reaches GitHub.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # i2pd 3.0.0: commit of the signed tag (verified on GitHub), built from source with the
+  # project's own static build scripts for Linux and macOS.
+  I2PD_VERSION: "3.0.0"
+  I2PD_COMMIT: 137dde2f433b2142eec7a2307608d7d082be086f
+  # Official Windows build, pinned to the SHA-512 published in i2pd's SHA512SUMS.
+  I2PD_WIN64_SHA512: 433ad508e85c7d8babee4fed81f2a55fc31f47ad261089d0a796ba5fed8f5bc5f78ff945ec7d5ada4a9d1d584d28181fe958b172fe64cc5100886d536794ed11
+
+jobs:
+  i2pd:
+    name: i2pd ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-24.04 }
+          - { name: linux-aarch64, os: ubuntu-24.04-arm }
+          - { name: macos-universal, os: macos-14 }
+          - { name: windows-x86_64, os: ubuntu-24.04 }
+    steps:
+      - uses: actions/checkout@v4
+        if: matrix.name != 'windows-x86_64'
+        with:
+          repository: PurpleI2P/i2pd
+          ref: ${{ env.I2PD_COMMIT }}
+          path: i2pd
+          persist-credentials: false
+      - name: Build (static, musl)
+        if: startsWith(matrix.name, 'linux')
+        run: |
+          docker run --rm -v "$PWD/i2pd:/src" -w /src alpine:3.22 sh contrib/static/build-musl.sh
+          mkdir out && cp i2pd/i2pd out/ && cp i2pd/LICENSE out/i2pd-LICENSE.txt
+          file out/i2pd
+      - name: Build (universal)
+        if: matrix.name == 'macos-universal'
+        run: |
+          cd i2pd && sh contrib/static/build-macos.sh && cd ..
+          mkdir out && cp i2pd/i2pd out/ && cp i2pd/LICENSE out/i2pd-LICENSE.txt
+          lipo -info out/i2pd
+      - name: Official build (verified)
+        if: matrix.name == 'windows-x86_64'
+        run: |
+          f=i2pd_${I2PD_VERSION}_win64_mingw.zip
+          curl -fsSL -o "$f" "https://github.com/PurpleI2P/i2pd/releases/download/${I2PD_VERSION}/$f"
+          echo "${I2PD_WIN64_SHA512}  $f" | sha512sum -c -
+          mkdir out && unzip -j "$f" '*i2pd.exe' -d out
+          curl -fsSL -o out/i2pd-LICENSE.txt "https://raw.githubusercontent.com/PurpleI2P/i2pd/${I2PD_COMMIT}/LICENSE"
+          ls -la out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: i2pd-${{ matrix.name }}
+          path: out/
+
+  build:
+    name: torrente ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-24.04 }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+          - { target: aarch64-apple-darwin, os: macos-14 }
+          - { target: x86_64-apple-darwin, os: macos-14 }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build (static musl, in Alpine)
+        if: contains(matrix.target, 'linux-musl')
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src rust:1-alpine sh -c \
+            "apk add -q musl-dev perl make pkgconf linux-headers && \
+             cargo build --release --locked -p torrente --features vendored"
+          mkdir out && cp target/release/torrente out/torrente
+          file out/torrente
+      - uses: dtolnay/rust-toolchain@stable
+        if: "!contains(matrix.target, 'linux-musl')"
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build
+        if: "!contains(matrix.target, 'linux-musl')"
+        shell: bash
+        env:
+          # No Visual C++ runtime needed on Windows.
+          RUSTFLAGS: ${{ contains(matrix.target, 'windows') && '-C target-feature=+crt-static' || '' }}
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
+        run: |
+          cargo build --release --locked -p torrente --target ${{ matrix.target }}
+          mkdir out
+          cp target/${{ matrix.target }}/release/torrente$([ "${{ runner.os }}" = Windows ] && echo .exe) out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.target }}
+          path: out/
+
+  package:
+    name: Package and draft release
+    needs: [i2pd, build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: macos-14
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: art
+      - name: Assemble
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          V=${TAG#v}
+          mkdir dist
+          lipo -create -output art/torrente-universal \
+            art/bin-aarch64-apple-darwin/torrente art/bin-x86_64-apple-darwin/torrente
+          # Plain binaries: what `torrente update` downloads.
+          cp art/bin-x86_64-unknown-linux-musl/torrente  dist/torrente-x86_64-unknown-linux-musl
+          cp art/bin-aarch64-unknown-linux-musl/torrente dist/torrente-aarch64-unknown-linux-musl
+          cp art/bin-x86_64-pc-windows-msvc/torrente.exe dist/torrente-x86_64-pc-windows-msvc.exe
+          cp art/torrente-universal                      dist/torrente-universal-apple-darwin
+          # Archives with i2pd for people installing by hand.
+          pack() { # name binary-dir i2pd-dir exe-suffix kind
+            d="stage/torrente-$V-$1"; mkdir -p "$d"
+            cp "$2/torrente$4" "$d/"; cp "$3/i2pd$4" "$3/i2pd-LICENSE.txt" "$d/"
+            cp LICENSE README.md README.es.md THIRD-PARTY.md "$d/"
+            chmod +x "$d/torrente$4" "$d/i2pd$4"
+            if [ "$5" = zip ]; then (cd stage && zip -qr "../dist/torrente-$V-$1.zip" "torrente-$V-$1")
+            else tar -C stage -czf "dist/torrente-$V-$1.tar.gz" "torrente-$V-$1"; fi
+          }
+          mkdir -p art/mac && cp art/torrente-universal art/mac/torrente
+          pack x86_64-linux  art/bin-x86_64-unknown-linux-musl  art/i2pd-linux-x86_64  ""   tar
+          pack aarch64-linux art/bin-aarch64-unknown-linux-musl art/i2pd-linux-aarch64 ""   tar
+          pack macos-universal art/mac                          art/i2pd-macos-universal "" tar
+          pack x86_64-windows art/bin-x86_64-pc-windows-msvc    art/i2pd-windows-x86_64 .exe zip
+          (cd dist && shasum -a 256 * > SHA256SUMS && cat SHA256SUMS)
+      - name: Draft release (unsigned until sign-release.sh runs)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" dist/* --draft --verify-tag --title "Torrente ${TAG#v}" \
+            --notes "Draft: waiting for the maintainer's minisign signature (scripts/sign-release.sh)."
