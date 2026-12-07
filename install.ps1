@@ -9,8 +9,8 @@
 # What it does: downloads the latest release from GitHub, verifies the minisign signature
 # of SHA256SUMS with the public key below (with minisign.exe if installed, otherwise with
 # the small verifier included here: Ed25519 per RFC 8032 and BLAKE2b per RFC 7693) and the
-# SHA-256 of the archive, and only then copies torrente.exe and i2pd.exe into
-# %LOCALAPPDATA%\Programs\Torrente and adds that folder to your user PATH.
+# SHA-256 of the archive, and only then copies torrente.exe, i2pd.exe and i2pd's reseed
+# certificates into %LOCALAPPDATA%\Programs\Torrente and adds that folder to your user PATH.
 #
 # Note: this download is a normal HTTPS connection to GitHub (it is not routed through Tor).
 # Environment: TORRENTE_INSTALL_DIR, TORRENTE_VERSION (e.g. 0.1.0).
@@ -255,10 +255,13 @@ function Install-Torrente {
         Write-Host 'SHA-256 OK.'
         Expand-Archive -LiteralPath "$tmp\$archive" -DestinationPath "$tmp\x"
         $src = Join-Path "$tmp\x" "torrente-$version-x86_64-windows"
-        foreach ($f in 'torrente.exe', 'i2pd.exe') {
+        foreach ($f in 'torrente.exe', 'i2pd.exe', 'certificates/reseed') {
             if (-not (Test-Path -LiteralPath (Join-Path $src $f))) { throw "unexpected archive layout ($f missing)" }
         }
         New-Item -ItemType Directory -Force -Path $dest | Out-Null
+        $certs = Join-Path $dest 'certificates'
+        if (Test-Path -LiteralPath $certs) { Remove-Item -LiteralPath $certs -Recurse -Force }
+        Copy-Item -LiteralPath (Join-Path $src 'certificates') -Destination $certs -Recurse
         foreach ($f in Get-ChildItem -LiteralPath $src -File) {
             $target = Join-Path $dest $f.Name
             if (Test-Path -LiteralPath $target) {

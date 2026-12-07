@@ -9,8 +9,9 @@
 #
 # What it does: downloads the latest release for this system from GitHub, verifies the
 # minisign signature of SHA256SUMS with the public key below and the SHA-256 of the archive,
-# and only then installs `torrente` and `i2pd` into ~/.local/bin (no sudo). Nothing else is
-# changed. The signature is checked with `minisign` if installed, otherwise with OpenSSL 3;
+# and only then installs `torrente` into ~/.local/bin and the I2P router it uses (i2pd and its
+# reseed certificates) into ~/.local/libexec/torrente (no sudo). Nothing else is changed.
+# The signature is checked with `minisign` (or rsign) if installed, otherwise with OpenSSL 3;
 # if neither can verify it, nothing is installed.
 #
 # Note: this download is a normal HTTPS connection to GitHub (it is not routed through Tor).
@@ -139,15 +140,29 @@ say "SHA-256 OK."
 
 tar -xzf "$T/$ARCHIVE" -C "$T"
 SRC="$T/torrente-$VERSION-$PLATFORM"
-[ -f "$SRC/torrente" ] && [ -f "$SRC/i2pd" ] || die "unexpected archive layout"
-mkdir -p "$DEST"
-for f in torrente i2pd; do
-  cp "$SRC/$f" "$DEST/.$f.new"
-  chmod 755 "$DEST/.$f.new"
-  mv -f "$DEST/.$f.new" "$DEST/$f"
-done
+[ -f "$SRC/torrente" ] && [ -f "$SRC/i2pd" ] && [ -d "$SRC/certificates/reseed" ] || die "unexpected archive layout"
+# Torrente finds its router in ../libexec/torrente relative to its own folder.
+LIBEXEC="$DEST/../libexec/torrente"
+mkdir -p "$DEST" "$LIBEXEC"
+LIBEXEC=$(cd "$LIBEXEC" && pwd)
+install_file() { # source target
+  cp "$1" "$2.new"
+  chmod 755 "$2.new"
+  mv -f "$2.new" "$2"
+}
+install_file "$SRC/i2pd" "$LIBEXEC/i2pd"
+rm -rf "$LIBEXEC/certificates.new"
+cp -R "$SRC/certificates" "$LIBEXEC/certificates.new"
+rm -rf "$LIBEXEC/certificates"
+mv "$LIBEXEC/certificates.new" "$LIBEXEC/certificates"
+cp "$SRC/i2pd-LICENSE.txt" "$LIBEXEC/" 2>/dev/null || true
+install_file "$SRC/torrente" "$DEST/torrente"
+if [ "$(uname -s)" = Darwin ]; then
+  # Downloaded with curl, so no quarantine attribute is set; clear it anyway in case.
+  xattr -d com.apple.quarantine "$DEST/torrente" "$LIBEXEC/i2pd" 2>/dev/null || true
+fi
 say ""
-say "Installed Torrente $VERSION and i2pd in $DEST."
+say "Installed Torrente $VERSION in $DEST and its I2P router (i2pd) in $LIBEXEC."
 case ":$PATH:" in
   *":$DEST:"*) ;;
   *) say "Add it to your PATH, e.g.:  echo 'export PATH=\"$DEST:\$PATH\"' >> ~/.profile" ;;

@@ -36,7 +36,6 @@ jobs:
           - { name: windows-x86_64, os: ubuntu-24.04 }
     steps:
       - uses: actions/checkout@v4
-        if: matrix.name != 'windows-x86_64'
         with:
           repository: PurpleI2P/i2pd
           ref: ${{ env.I2PD_COMMIT }}
@@ -47,12 +46,14 @@ jobs:
         run: |
           docker run --rm -v "$PWD/i2pd:/src" -w /src alpine:3.22 sh contrib/static/build-musl.sh
           mkdir out && cp i2pd/i2pd out/ && cp i2pd/LICENSE out/i2pd-LICENSE.txt
+          cp -R i2pd/contrib/certificates out/certificates
           file out/i2pd
       - name: Build (universal)
         if: matrix.name == 'macos-universal'
         run: |
           cd i2pd && sh contrib/static/build-macos.sh && cd ..
           mkdir out && cp i2pd/i2pd out/ && cp i2pd/LICENSE out/i2pd-LICENSE.txt
+          cp -R i2pd/contrib/certificates out/certificates
           lipo -info out/i2pd
       - name: Official build (verified)
         if: matrix.name == 'windows-x86_64'
@@ -61,7 +62,9 @@ jobs:
           curl -fsSL -o "$f" "https://github.com/PurpleI2P/i2pd/releases/download/${I2PD_VERSION}/$f"
           echo "${I2PD_WIN64_SHA512}  $f" | sha512sum -c -
           mkdir out && unzip -j "$f" '*i2pd.exe' -d out
-          curl -fsSL -o out/i2pd-LICENSE.txt "https://raw.githubusercontent.com/PurpleI2P/i2pd/${I2PD_COMMIT}/LICENSE"
+          # Reseed/family certificates and license from the same (verified) source tag.
+          cp i2pd/LICENSE out/i2pd-LICENSE.txt
+          cp -R i2pd/contrib/certificates out/certificates
           ls -la out
       - uses: actions/upload-artifact@v4
         with:
@@ -145,6 +148,7 @@ jobs:
           pack() { # name binary-dir i2pd-dir exe-suffix kind
             d="stage/torrente-$V-$1"; mkdir -p "$d"
             cp "$2/torrente$4" "$d/"; cp "$3/i2pd$4" "$3/i2pd-LICENSE.txt" "$d/"
+            cp -R "$3/certificates" "$d/certificates"
             cp LICENSE README.md README.es.md THIRD-PARTY.md "$d/"
             chmod +x "$d/torrente$4" "$d/i2pd$4"
             if [ "$5" = zip ]; then (cd stage && zip -qr "../dist/torrente-$V-$1.zip" "torrente-$V-$1")
