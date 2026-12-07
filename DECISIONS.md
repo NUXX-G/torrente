@@ -421,3 +421,43 @@ each section.
   a separate test key; a test asserts the release key does not verify them.
 - `torrente update` refuses to run while `REPOSITORY` still holds the `<USUARIO>`
   placeholder.
+
+## Packaging, release and documentation (phase 12)
+
+- **Release builds.** Linux: static musl binaries built in Alpine (`vendored` feature
+  compiles libdbus in for the keyring), x86_64 and aarch64 on native runners. macOS: one
+  universal binary (`lipo` of both architectures, deployment target 12.0). Windows: x86_64
+  with a static C runtime. aarch64 Windows is left out for now (it could not be tested;
+  the x86_64 build runs under emulation on Windows on ARM).
+- **i2pd in the archives.** Linux and macOS: built from the pinned commit of the signed 3.0.0
+  tag with i2pd's own static build scripts. Windows: the official build, checked against
+  the SHA-512 i2pd publishes. Every archive carries i2pd's `certificates/` (without the
+  reseed certificates a fresh router cannot bootstrap) and its license.
+- **Signing stays offline.** CI produces a *draft* release with `SHA256SUMS`; the
+  maintainer signs it locally (`scripts/sign-release.sh`) and publishes. A key stored as a
+  CI secret would let anyone who compromises the workflow ship signed malware.
+- **Install scripts verify before installing**: minisign or rsign if present, otherwise
+  OpenSSL 3 (`install.sh`) or a small built-in verifier (`install.ps1`: Ed25519 per RFC
+  8032 and BLAKE2b per RFC 7693, ~200 lines of C# compiled by PowerShell), so verification
+  never depends on a tool the user lacks. They download over plain HTTPS (documented):
+  routing them over Tor would require installing Tor first.
+- **Install layout.** `torrente` in a `bin` folder, the router in `../libexec/torrente`
+  (scripts, Homebrew) or `../lib/torrente` (.deb, .rpm, AUR, following distribution
+  policies), next to the executable on Windows. Discovery follows the real executable
+  through symlinks (Homebrew's `bin`, winget's `Links`).
+- **Packages.** `.deb`/`.rpm` with nfpm (single static binary, no build system needed);
+  Homebrew, Scoop, winget and AUR manifests generated from the signed `SHA256SUMS` by
+  `scripts/package-manifests.js`. Publishing them needs the maintainer's accounts
+  (tap/bucket repositories, winget-pkgs PR, AUR SSH key), so it is a documented manual step
+  (`docs/RELEASING.md`). `cargo install` works from git; crates.io publishing is not set up
+  (it needs every workspace crate published).
+- **Bundled router recovers.** If the bundled i2pd exits, the kill switch holds all traffic
+  (as before) and the supervisor now starts a new i2pd instead of waiting forever.
+  `scripts/bundled-test.sh` checks start, `Ready`, `doctor`, kill switch and recovery with
+  the release layout.
+- **README images** are rendered from the real interface fed with simulated data
+  (`examples/demo.rs`) by VHS in Docker, so they are original and reproducible. VHS cannot
+  send function keys, hence `--screen N` in the demo; `Alt+1..6` was added as screen
+  shortcuts anyway because some terminals keep F1/F11.
+- **Comparison table** describes typical setups rather than naming other programs, so it
+  cannot misstate a specific project's current behaviour.

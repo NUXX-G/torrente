@@ -62,6 +62,11 @@ jobs:
           TORRENTE_LIVE_DATAGRAMS: "1"
         run: cargo test --workspace --locked -- --nocapture
         timeout-minutes: 30
+      - name: Bundled router (release layout, kill switch, restart)
+        run: |
+          cargo build --locked -p torrente
+          BUNDLED_BIN=target/debug/torrente sh scripts/bundled-test.sh
+        timeout-minutes: 20
       - name: Leak test (no traffic outside SAM)
         if: hashFiles('scripts/leak-test.sh') != ''
         run: sudo -E env "PATH=$PATH" scripts/leak-test.sh

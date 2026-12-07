@@ -197,6 +197,16 @@ async fn hello(cfg: &SamConfig) -> Result<(BufReader<TcpStream>, String)> {
     Ok((conn, version))
 }
 
+/// `true` if the negotiated SAM version ("3.1", "3.3"…) is at least `major.minor`.
+fn version_at_least(version: &str, major: u32, minor: u32) -> bool {
+    let mut parts = version
+        .trim()
+        .split('.')
+        .map(|p| p.parse::<u32>().unwrap_or(0));
+    let v = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+    v >= (major, minor)
+}
+
 async fn read_reply(conn: &mut BufReader<TcpStream>) -> Result<Reply> {
     match read_line(conn).await? {
         Some(l) => parse_reply(&l),
@@ -329,7 +339,10 @@ impl Session {
             String::new()
         };
         let options = opts.option_string()?;
-        let primary = opts.style == SessionStyle::Primary;
+        // PRIMARY sessions and their datagram subsessions are SAM 3.3. An older bridge (e.g.
+        // i2pd 2.x answering 3.1) refuses the subsessions and closes the control socket,
+        // which would take the whole session down: use a plain STREAM session there.
+        let primary = opts.style == SessionStyle::Primary && version_at_least(&version, 3, 3);
 
         let create = |style: &str| {
             format!("SESSION CREATE STYLE={style} ID={id} DESTINATION={dest}{sig}{options}")
@@ -638,6 +651,16 @@ mod tests {
         d.extend_from_slice(&[0u8; 256]);
         d.extend_from_slice(&[3u8; 32]);
         i2p_b64_encode(&d)
+    }
+
+    #[test]
+    fn primary_needs_sam_3_3() {
+        assert!(version_at_least("3.3", 3, 3));
+        assert!(version_at_least("3.10", 3, 3));
+        assert!(version_at_least("4.0", 3, 3));
+        assert!(!version_at_least("3.1", 3, 3));
+        assert!(!version_at_least("3.2", 3, 3));
+        assert!(!version_at_least("garbage", 3, 3));
     }
 
     /// A tiny fake SAM bridge good enough to exercise the client state machine.

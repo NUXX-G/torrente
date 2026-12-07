@@ -420,6 +420,18 @@ impl RouterManager {
         });
     }
 
+    /// The bundled router's process has ended (it crashed or was killed) and must be started
+    /// again. Always `false` for an external router.
+    pub async fn exited(&self) -> bool {
+        if self.mode != RouterMode::Bundled {
+            return false;
+        }
+        match self.shared.child.lock().await.as_mut() {
+            None => true,
+            Some(c) => matches!(c.try_wait(), Ok(Some(_))),
+        }
+    }
+
     /// Stops the bundled router (no-op for an external one).
     pub async fn stop(&self) {
         let child = self.shared.child.lock().await.take();

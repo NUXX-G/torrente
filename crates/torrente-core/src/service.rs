@@ -306,8 +306,14 @@ impl Service {
         if let Some(sam) = &self.sam_override {
             return Ok(sam.clone());
         }
-        if let Some(r) = self.router.lock().expect("router").clone() {
-            return Ok(r.sam_config());
+        let existing = self.router.lock().expect("router").clone();
+        if let Some(r) = existing {
+            if !r.exited().await {
+                return Ok(r.sam_config());
+            }
+            // The bundled i2pd died: the kill switch already holds all traffic; start it again.
+            tracing::warn!("the bundled I2P router stopped; starting it again");
+            *self.router.lock().expect("router") = None;
         }
         let cfg = self.config();
         let mut rc = RouterConfig::new(self.paths.router_dir());

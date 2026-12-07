@@ -71,7 +71,7 @@ docker exec "$P-app" sh -c '
   ready=""
   for i in $(seq 1 120); do
     sleep 5
-    if $T status --json 2>/dev/null | grep -q "\"router\": *\"Ready\""; then ready=1; break; fi
+    if $T status --json 2>/dev/null | grep -q "\"router\": *\"ready\""; then ready=1; break; fi
   done
   [ -n "$ready" ] && echo "I2P ready after ~$((i * 5))s" || echo "I2P not ready yet (continuing: SAM traffic is still checked)"
   # Random info-hash: Torrente looks for it on the I2P trackers, the DHT and UDP announces.
