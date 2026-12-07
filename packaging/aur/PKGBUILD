@@ -1,0 +1,28 @@
+# AUR package torrente-bin (generated for each release by scripts/package-manifests.js).
+pkgname=torrente-bin
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc="Private BitTorrent client that works only over I2P"
+arch=('x86_64' 'aarch64')
+url="https://github.com/<USUARIO>/torrente"
+license=('MIT')
+optdepends=('clamav: local antimalware scan of finished downloads')
+provides=('torrente')
+conflicts=('torrente')
+options=('!strip' '!debug')
+source_x86_64=("$url/releases/download/v$pkgver/torrente-$pkgver-x86_64-linux.tar.gz")
+source_aarch64=("$url/releases/download/v$pkgver/torrente-$pkgver-aarch64-linux.tar.gz")
+sha256sums_x86_64=('@SHA_LINUX_X86_64@')
+sha256sums_aarch64=('@SHA_LINUX_AARCH64@')
+
+package() {
+  cd "torrente-$pkgver-$CARCH-linux"
+  install -Dm755 torrente "$pkgdir/usr/bin/torrente"
+  # The bundled I2P router: torrente looks for it in ../lib/torrente.
+  install -Dm755 i2pd "$pkgdir/usr/lib/torrente/i2pd"
+  cp -r certificates "$pkgdir/usr/lib/torrente/certificates"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 i2pd-LICENSE.txt "$pkgdir/usr/share/licenses/$pkgname/i2pd-LICENSE.txt"
+  install -Dm644 THIRD-PARTY.md "$pkgdir/usr/share/doc/$pkgname/THIRD-PARTY.md"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

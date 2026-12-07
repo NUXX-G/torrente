@@ -1,0 +1,42 @@
+# .deb and .rpm packages (nfpm), built by .github/workflows/release.yml.
+# @...@ fields are filled by the workflow.
+name: torrente
+arch: "@ARCH@"
+platform: linux
+version: "@VERSION@"
+section: net
+priority: optional
+maintainer: "Torrente contributors <<USUARIO>@users.noreply.github.com>"
+description: |
+  Private BitTorrent client that works only over I2P.
+  All BitTorrent traffic goes through the I2P anonymous network (SAM bridge): no peer,
+  tracker or third party learns your IP address. Includes a kill switch, quarantine with
+  antimalware checks and the i2pd router.
+vendor: Torrente
+homepage: https://github.com/<USUARIO>/torrente
+license: MIT
+# Files are world-readable, never group-writable.
+umask: 0o022
+suggests:
+  - clamav
+contents:
+  - src: "@SRC@/torrente"
+    dst: /usr/bin/torrente
+    file_info:
+      mode: 0755
+  # The bundled I2P router: torrente looks for it in ../lib/torrente.
+  - src: "@SRC@/i2pd"
+    dst: /usr/lib/torrente/i2pd
+    file_info:
+      mode: 0755
+  - src: "@SRC@/certificates"
+    dst: /usr/lib/torrente/certificates
+    type: tree
+  - src: "@SRC@/LICENSE"
+    dst: /usr/share/doc/torrente/LICENSE
+  - src: "@SRC@/i2pd-LICENSE.txt"
+    dst: /usr/share/doc/torrente/i2pd-LICENSE.txt
+  - src: "@SRC@/THIRD-PARTY.md"
+    dst: /usr/share/doc/torrente/THIRD-PARTY.md
+  - src: "@SRC@/README.md"
+    dst: /usr/share/doc/torrente/README.md
