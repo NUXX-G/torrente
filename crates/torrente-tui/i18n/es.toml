@@ -139,7 +139,7 @@
 "help.prio" = "f  cambiar la prioridad del archivo seleccionado (pestaña Archivos)"
 "help.queue" = "+ / -  mover en la cola"
 "help.announce" = "u  anunciar ahora a los trackers"
-"help.screens" = "F1-F6  Torrents, Búsqueda, RSS, Cuarentena, Programador, Ajustes"
+"help.screens" = "F1-F6 o Alt+1-6  Torrents, Búsqueda, RSS, Cuarentena, Programador, Ajustes"
 "help.mouse" = "Ratón: clic para seleccionar, rueda para desplazar"
 "help.theme" = "T  cambiar tema claro/oscuro"
 "help.quit" = "q  salir"

@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 320" width="640" height="320" role="img" aria-labelledby="t">
+  <title id="t">Torrente</title>
+  <!-- Original vector drawing for the Torrente project: a pair of aviator sunglasses
+       (privacy: you see out, nobody sees in). MIT licensed with the project. -->
+  <defs>
+    <linearGradient id="lens" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#E8873A"/>
+      <stop offset="0.55" stop-color="#B9561C"/>
+      <stop offset="1" stop-color="#7A3210"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.3" cy="0.25" r="0.6">
+      <stop offset="0" stop-color="#FFD9B0" stop-opacity="0.35"/>
+      <stop offset="1" stop-color="#FFD9B0" stop-opacity="0"/>
+    </radialGradient>
+    <g id="half">
+      <!-- temple hinge -->
+      <path d="M86 118 L58 116 Q50 116 50 124 Q50 132 58 132 L84 134" fill="#1B1B1F"/>
+      <!-- lens -->
+      <path d="M302 98 C252 84 152 84 110 98 C82 108 76 140 84 172 C96 222 150 252 200 246 C262 238 300 196 308 150 C312 122 314 102 302 98 Z"
+            fill="url(#lens)" stroke="#1B1B1F" stroke-width="11" stroke-linejoin="round"/>
+      <path d="M302 98 C252 84 152 84 110 98 C82 108 76 140 84 172 C96 222 150 252 200 246 C262 238 300 196 308 150 C312 122 314 102 302 98 Z"
+            fill="url(#glow)"/>
+      <!-- reflections -->
+      <path d="M150 196 L184 118" stroke="#FFE3C6" stroke-opacity="0.55" stroke-width="9" stroke-linecap="round"/>
+      <path d="M176 192 L204 128" stroke="#FFE3C6" stroke-opacity="0.4" stroke-width="6" stroke-linecap="round"/>
+      <path d="M252 212 L266 186" stroke="#FFE3C6" stroke-opacity="0.3" stroke-width="4" stroke-linecap="round"/>
+    </g>
+  </defs>
+  <use href="#half"/>
+  <use href="#half" transform="translate(640 0) scale(-1 1)"/>
+  <!-- double bridge -->
+  <path d="M232 92 Q320 70 408 92" fill="none" stroke="#1B1B1F" stroke-width="9" stroke-linecap="round"/>
+  <path d="M302 118 Q320 100 338 118" fill="none" stroke="#1B1B1F" stroke-width="8" stroke-linecap="round"/>
+</svg>

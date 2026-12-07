@@ -35,6 +35,8 @@ pub struct TuiOptions {
     pub mouse: bool,
     /// The service runs inside this process: quitting stops it (asks first).
     pub owns_service: bool,
+    /// Screen shown first.
+    pub start_screen: app::Screen,
 }
 
 impl TuiOptions {
@@ -46,6 +48,7 @@ impl TuiOptions {
             ascii: cfg.general.ascii,
             mouse: cfg.general.mouse,
             owns_service,
+            start_screen: app::Screen::Torrents,
         }
     }
 }
@@ -66,6 +69,7 @@ pub fn new_app(api: Arc<dyn Api>, opts: &TuiOptions) -> App {
         opts.mouse,
     );
     app.owns_service = opts.owns_service;
+    app.screen = opts.start_screen;
     app
 }
 

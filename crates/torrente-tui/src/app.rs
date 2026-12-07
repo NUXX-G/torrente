@@ -329,6 +329,15 @@ impl App {
         }];
     }
 
+    /// Switches to screen `n` (1-based, as on the F keys).
+    fn go_screen(&mut self, n: usize) -> Action {
+        self.screen = Screen::ALL[n.clamp(1, Screen::ALL.len()) - 1];
+        if self.screen == Screen::Search && self.search.input.is_empty() {
+            self.search.editing = true;
+        }
+        Action::Refresh
+    }
+
     pub async fn handle(&mut self, ev: Event) -> Action {
         match ev {
             Event::Key(k) if k.kind != KeyEventKind::Release => self.key(k).await,
@@ -472,12 +481,10 @@ impl App {
                 self.modal = Modal::Help;
                 Action::None
             }
-            KeyCode::F(n @ 1..=6) => {
-                self.screen = Screen::ALL[(n - 1) as usize];
-                if self.screen == Screen::Search && self.search.input.is_empty() {
-                    self.search.editing = true;
-                }
-                Action::Refresh
+            // Alt+1..6 too: some terminals keep F1/F11 for themselves.
+            KeyCode::F(n @ 1..=6) => self.go_screen(n as usize),
+            KeyCode::Char(c @ '1'..='6') if k.modifiers.contains(KeyModifiers::ALT) => {
+                self.go_screen(c as usize - '0' as usize)
             }
             KeyCode::Char('T') => {
                 self.theme = self.theme.toggled();

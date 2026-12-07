@@ -450,3 +450,21 @@ async fn search_rss_and_schedule_screens() {
     assert!(text.contains("← now"));
     assert!(text.contains("pause everything"));
 }
+
+#[tokio::test]
+async fn alt_digits_switch_screens_like_f_keys() {
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    let opts = TuiOptions::from_config(&Config::default(), true);
+    let mut app = new_app(Arc::new(Fake), &opts);
+    let alt = |c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT));
+    app.handle(alt('4')).await;
+    assert_eq!(app.screen, Screen::Quarantine);
+    app.handle(alt('6')).await;
+    assert_eq!(app.screen, Screen::Settings);
+    app.handle(alt('1')).await;
+    assert_eq!(app.screen, Screen::Torrents);
+    // Without Alt a digit still selects a detail tab.
+    app.handle(key(KeyCode::Char('2'))).await;
+    assert_eq!(app.screen, Screen::Torrents);
+    assert_eq!(app.tab, Tab::ALL[1]);
+}

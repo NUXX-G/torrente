@@ -139,7 +139,7 @@
 "help.prio" = "f  change priority of the selected file (Files tab)"
 "help.queue" = "+ / -  move in the queue"
 "help.announce" = "u  announce to trackers now"
-"help.screens" = "F1-F6  Torrents, Search, RSS, Quarantine, Scheduler, Settings"
+"help.screens" = "F1-F6 or Alt+1-6  Torrents, Search, RSS, Quarantine, Scheduler, Settings"
 "help.mouse" = "Mouse: click to select, wheel to scroll"
 "help.theme" = "T  switch light/dark theme"
 "help.quit" = "q  quit"
