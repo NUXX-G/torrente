@@ -64,7 +64,9 @@ docker exec "$NAME" sh -c '
   [ -n "$engaged" ] || { echo "FAIL: kill switch not engaged"; $T status; exit 1; }
   echo "OK: kill switch engaged ${engaged}s after the router died"
   back=""
-  for i in $(seq 1 60); do
+  # Torrente waits up to 600 s for the new session (SAM session_timeout): tunnels after a
+  # router restart can take minutes when the I2P network is slow.
+  for i in $(seq 1 126); do
     sleep 5
     if $T status --json | grep -q "\"kill_switch_engaged\": *false"; then back=$((i * 5)); break; fi
   done
