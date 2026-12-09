@@ -224,6 +224,7 @@ impl Service {
                 save_dir: r.download_dir.clone(),
                 paused: false,
                 sequential: r.sequential.then_some(true),
+                choose_files: false,
             };
             let outcome = self.add_request(req).await;
             let mut feeds = self.rss.feeds.lock().expect("rss");

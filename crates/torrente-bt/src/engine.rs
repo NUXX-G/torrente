@@ -143,6 +143,9 @@ pub struct AddOptions {
     pub file_priorities: Option<Vec<FilePriority>>,
     pub resume: Option<ResumeData>,
     pub extra_peers: Vec<PeerAddr>,
+    /// Pause as soon as the file list is known and wait for `choose_files` (torrents with a
+    /// single file start at once).
+    pub choose_files: bool,
 }
 
 impl AddOptions {
@@ -154,6 +157,7 @@ impl AddOptions {
             file_priorities: None,
             resume: None,
             extra_peers: Vec::new(),
+            choose_files: false,
         }
     }
 }
@@ -533,6 +537,7 @@ impl Engine {
             down_limit: r.map(|r| r.down_limit).unwrap_or(0),
             up_limit: r.map(|r| r.up_limit).unwrap_or(0),
             magnet: magnet_uri.or_else(|| r.and_then(|r| r.magnet.clone())),
+            choose_files: opts.choose_files || r.is_some_and(|r| r.awaiting_files),
         };
         let handle = torrent::spawn(self.shared.clone(), init);
         torrents.insert(id, handle);
@@ -620,6 +625,15 @@ impl Engine {
         p: FilePriority,
     ) -> Result<(), EngineError> {
         self.send(id, TorrentCmd::SetFilePriority(file, p)).await
+    }
+
+    /// Sets every file's priority at once and starts a torrent that waited for the choice.
+    pub async fn choose_files(
+        &self,
+        id: InfoHash,
+        priorities: Vec<FilePriority>,
+    ) -> Result<(), EngineError> {
+        self.send(id, TorrentCmd::ChooseFiles(priorities)).await
     }
 
     pub async fn set_sequential(&self, id: InfoHash, on: bool) -> Result<(), EngineError> {

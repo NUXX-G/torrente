@@ -236,6 +236,77 @@ async fn skipped_files_and_sequential() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waits_for_the_choice_of_files() {
+    let net = MemoryNetwork::new();
+    let seed_t = net.node(12);
+    let leech_t = net.node(13);
+    let files = vec![("a.bin", data(150_000, 6)), ("b.bin", data(150_000, 7))];
+    let meta = Arc::new(Metainfo::from_bytes(&make_torrent(&files, 64 * 1024, None)).unwrap());
+    let seed_dir = tempfile::tempdir().unwrap();
+    write_files(seed_dir.path(), &files);
+    let seeder = Engine::new(seed_t.clone(), settings());
+    seeder
+        .add(
+            Source::Metainfo(meta.clone()),
+            AddOptions::new(seed_dir.path().into()),
+        )
+        .unwrap();
+    wait_for(&seeder, |s| s.state == TorrentState::Seeding, 20).await;
+
+    let leech_dir = tempfile::tempdir().unwrap();
+    let leecher = Engine::new(leech_t.clone(), settings());
+    let mut opts = AddOptions::new(leech_dir.path().into());
+    opts.choose_files = true;
+    let id = leecher.add(Source::Metainfo(meta.clone()), opts).unwrap();
+    wait_for(&leecher, |s| s.awaiting_files, 10).await;
+    leecher
+        .add_peers(id, vec![seed_t.local()], PeerSource::Manual)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let s = leecher.list().into_iter().find(|s| s.id == id).unwrap();
+    assert_eq!(s.downloaded, 0, "nothing is downloaded before the choice");
+    assert!(s.lonely.is_none(), "a waiting torrent is not looking for peers");
+
+    leecher
+        .choose_files(id, vec![FilePriority::Skip, FilePriority::Normal])
+        .await
+        .unwrap();
+    leecher
+        .add_peers(id, vec![seed_t.local()], PeerSource::Manual)
+        .await
+        .unwrap();
+    wait_for(&leecher, |s| s.state == TorrentState::Completed, 60).await;
+    assert_eq!(
+        std::fs::read(leech_dir.path().join("set/b.bin")).unwrap(),
+        files[1].1
+    );
+    let s = leecher.list().into_iter().find(|s| s.id == id).unwrap();
+    assert!(!s.awaiting_files);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn counts_time_without_peers() {
+    let net = MemoryNetwork::new();
+    let t = net.node(14);
+    let files = vec![("x.bin", data(70_000, 8))];
+    let meta = Arc::new(Metainfo::from_bytes(&make_torrent(&files, 64 * 1024, None)).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::new(t.clone(), settings());
+    let id = engine
+        .add(Source::Metainfo(meta), AddOptions::new(dir.path().into()))
+        .unwrap();
+    wait_for(
+        &engine,
+        |s| s.lonely.is_some_and(|d| d >= Duration::from_secs(2)),
+        15,
+    )
+    .await;
+    engine.pause(id).await.unwrap();
+    wait_for(&engine, |s| s.lonely.is_none(), 5).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kill_switch_stops_and_resumes() {
     let net = MemoryNetwork::new();
     let seed_t = net.node(20);

@@ -41,6 +41,8 @@ fn torrent() -> TorrentInfo {
         up_limit: 0,
         files: 1,
         verdict: None,
+        awaiting_files: false,
+        no_peers_secs: None,
     }
 }
 

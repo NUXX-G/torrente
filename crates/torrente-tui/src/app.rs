@@ -837,6 +837,7 @@ impl App {
                 save_dir: None,
                 paused: false,
                 sequential: None,
+                choose_files: false,
             })
             .await
             .map_err(|e| e.0)

@@ -589,6 +589,7 @@ impl Service {
         self.quarantine.register(id, save_dir);
         let mut opts = AddOptions::new(self.quarantine.dir_for(&id));
         opts.paused = req.paused;
+        opts.choose_files = req.choose_files;
         opts.sequential = req
             .sequential
             .unwrap_or(cfg.bittorrent.sequential_by_default);
@@ -779,6 +780,26 @@ impl Api for Service {
     async fn announce(&self, id: &str) -> ApiResult<()> {
         self.engine
             .announce_now(parse_id(id)?)
+            .await
+            .map_err(ApiError::new)
+    }
+
+    async fn choose_files(&self, id: &str, wanted: Vec<bool>) -> ApiResult<()> {
+        if !wanted.iter().any(|w| *w) {
+            return Err(ApiError::new("choose at least one file"));
+        }
+        let prio = wanted
+            .into_iter()
+            .map(|w| {
+                if w {
+                    torrente_bt::FilePriority::Normal
+                } else {
+                    torrente_bt::FilePriority::Skip
+                }
+            })
+            .collect();
+        self.engine
+            .choose_files(parse_id(id)?, prio)
             .await
             .map_err(ApiError::new)
     }
@@ -997,6 +1018,7 @@ mod tests {
                 save_dir: Some(d.path().into()),
                 paused: false,
                 sequential: None,
+                choose_files: false,
             })
             .await
             .unwrap();

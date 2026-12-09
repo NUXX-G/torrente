@@ -83,6 +83,7 @@ pub async fn command(api: &dyn Api, cmd: &Command) -> Result<()> {
                             .map(|d| std::path::absolute(d).unwrap_or(d.clone())),
                         paused: *paused,
                         sequential: sequential.then_some(true),
+                        choose_files: false,
                     })
                     .await?;
                 println!("added {id}");
@@ -230,6 +231,7 @@ async fn search(
                 save_dir: dir.map(|d| std::path::absolute(d).unwrap_or(d.into())),
                 paused: false,
                 sequential: None,
+                choose_files: false,
             })
             .await?;
         println!("added {id}: {}", clean(&r.title));
@@ -909,6 +911,8 @@ mod tests {
             up_limit: 0,
             files: 0,
             verdict: None,
+            awaiting_files: false,
+            no_peers_secs: None,
         }
     }
 

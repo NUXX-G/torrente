@@ -183,6 +183,8 @@ impl Demo {
             up_limit: 0,
             files: it.files.len(),
             verdict: done.then(|| "clean".into()),
+            awaiting_files: false,
+            no_peers_secs: None,
         }
     }
 }

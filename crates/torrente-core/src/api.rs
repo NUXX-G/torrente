@@ -114,6 +114,13 @@ pub struct TorrentInfo {
     pub files: usize,
     /// Antimalware verdict (phase 8); `None` until scanned.
     pub verdict: Option<String>,
+    /// Paused until the user picks which files to download.
+    #[serde(default)]
+    pub awaiting_files: bool,
+    /// Seconds spent looking for peers without finding any on I2P (`None` once one is
+    /// known, or while paused / blocked). Front-ends warn after a minute.
+    #[serde(default)]
+    pub no_peers_secs: Option<u64>,
 }
 
 impl From<&TorrentSnapshot> for TorrentInfo {
@@ -156,6 +163,8 @@ impl From<&TorrentSnapshot> for TorrentInfo {
             up_limit: s.up_limit,
             files: s.num_files,
             verdict: None,
+            awaiting_files: s.awaiting_files,
+            no_peers_secs: s.lonely.map(|d| d.as_secs()),
         }
     }
 }
@@ -478,6 +487,9 @@ pub struct AddRequest {
     pub save_dir: Option<PathBuf>,
     pub paused: bool,
     pub sequential: Option<bool>,
+    /// Ask which files to download before starting (torrents with several files).
+    #[serde(default)]
+    pub choose_files: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -519,6 +531,11 @@ pub trait Api: Send + Sync {
     async fn recheck(&self, id: &str) -> ApiResult<()>;
     async fn announce(&self, id: &str) -> ApiResult<()>;
     async fn set_file_priority(&self, id: &str, file: usize, p: Priority) -> ApiResult<()>;
+    /// The files to download (one flag per file) for a torrent added with
+    /// `choose_files`; starts it.
+    async fn choose_files(&self, _id: &str, _wanted: Vec<bool>) -> ApiResult<()> {
+        Err(ApiError::new("not supported"))
+    }
     async fn set_sequential(&self, id: &str, on: bool) -> ApiResult<()>;
     /// Bytes per second, 0 = unlimited.
     async fn set_global_limits(&self, down: u64, up: u64) -> ApiResult<()>;

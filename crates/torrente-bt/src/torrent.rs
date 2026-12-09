@@ -154,6 +154,10 @@ pub struct TorrentSnapshot {
     pub down_limit: u64,
     pub up_limit: u64,
     pub num_files: usize,
+    /// Added with "choose the files first": paused until the user picks them.
+    pub awaiting_files: bool,
+    /// How long it has been looking for peers without ever knowing one (active time only).
+    pub lonely: Option<Duration>,
 }
 
 #[derive(Debug, Clone)]
@@ -228,6 +232,8 @@ pub struct ResumeData {
     pub down_limit: u64,
     pub up_limit: u64,
     pub trackers: Vec<String>,
+    /// Still waiting for the user's choice of files.
+    pub awaiting_files: bool,
 }
 
 /// Commands to a torrent actor.
@@ -240,6 +246,8 @@ pub enum TorrentCmd {
     Move(PathBuf, oneshot::Sender<Result<(), String>>),
     Stop(oneshot::Sender<()>, bool),
     SetFilePriority(usize, FilePriority),
+    /// The user's choice of files for a torrent awaiting it; starts the download.
+    ChooseFiles(Vec<FilePriority>),
     SetSequential(bool),
     SetLimits(u64, u64),
     AddPeers(Vec<PeerAddr>, PeerSource),
@@ -385,6 +393,7 @@ pub(crate) struct Init {
     pub down_limit: u64,
     pub up_limit: u64,
     pub magnet: Option<String>,
+    pub choose_files: bool,
 }
 
 /// Handle kept by the engine.
@@ -450,6 +459,11 @@ struct Actor {
     /// Peers that sent bad data (forged metadata): never contacted again by this torrent.
     banned: HashSet<[u8; 32]>,
     next_conn: u64,
+    /// Waits for the user's choice of files (paused as soon as the metadata is known).
+    awaiting_files: bool,
+    /// Active time spent without knowing a single peer; reset by a pause or the kill switch.
+    lonely_since: Option<Instant>,
+    found_peer: bool,
 }
 
 pub(crate) fn spawn(shared: Arc<EngineShared>, init: Init) -> TorrentHandle {
@@ -485,6 +499,8 @@ pub(crate) fn spawn(shared: Arc<EngineShared>, init: Init) -> TorrentHandle {
         down_limit: init.down_limit,
         up_limit: init.up_limit,
         num_files: 0,
+        awaiting_files: init.choose_files,
+        lonely: None,
     };
     let (snap_tx, snapshot) = watch::channel(placeholder);
     let now = Instant::now();
@@ -550,6 +566,9 @@ pub(crate) fn spawn(shared: Arc<EngineShared>, init: Init) -> TorrentHandle {
         stopping: false,
         banned: HashSet::new(),
         next_conn: 0,
+        awaiting_files: init.choose_files,
+        lonely_since: None,
+        found_peer: false,
     };
     actor.add_known(init.peers, PeerSource::Magnet);
     match init.meta {
@@ -649,6 +668,18 @@ impl Actor {
             }
         }
         self.update_all_interest();
+        if self.awaiting_files {
+            let real_files = meta.files.iter().filter(|f| !f.padding).count();
+            if real_files <= 1 {
+                // Nothing to choose.
+                self.awaiting_files = false;
+            } else if !self.user_paused {
+                // Hold here, before a single piece is requested, until the user picks.
+                self.user_paused = true;
+                self.close_all_peers();
+                self.announce_all(Event::Stopped);
+            }
+        }
     }
 
     fn apply_priorities(&mut self) {
@@ -800,6 +831,7 @@ impl Actor {
                 self.announce_all(Event::Stopped);
             }
             TorrentCmd::Resume => {
+                self.awaiting_files = false;
                 self.user_paused = false;
                 self.error = None;
                 for t in &mut self.trackers {
@@ -822,6 +854,24 @@ impl Actor {
             TorrentCmd::Recheck => self.start_check(),
             TorrentCmd::Move(dir, reply) => self.start_move(dir, reply),
             TorrentCmd::Stop(..) => {}
+            TorrentCmd::ChooseFiles(prio) => {
+                if self
+                    .meta
+                    .as_ref()
+                    .is_some_and(|m| m.files.len() == prio.len())
+                {
+                    self.file_prio = prio;
+                    self.apply_priorities();
+                }
+                self.awaiting_files = false;
+                self.user_paused = false;
+                self.error = None;
+                for t in &mut self.trackers {
+                    t.next = Instant::now();
+                    t.started = false;
+                }
+                self.update_all_interest();
+            }
             TorrentCmd::SetFilePriority(i, p) => {
                 if i < self.file_prio.len() {
                     let was_complete = self.pm.as_ref().is_some_and(|pm| pm.is_complete());
@@ -1571,6 +1621,7 @@ impl Actor {
     // ---- periodic work ----
 
     fn on_tick(&mut self) {
+        self.update_lonely();
         self.down.tick(Duration::from_secs(1));
         self.up.tick(Duration::from_secs(1));
         // The torrent upload meter accumulates what each connection sent since last tick.
@@ -2049,6 +2100,23 @@ impl Actor {
             down_limit: self.limiter_down.rate(),
             up_limit: self.limiter_up.rate(),
             num_files: self.meta.as_ref().map(|m| m.files.len()).unwrap_or(0),
+            awaiting_files: self.awaiting_files,
+            lonely: self.lonely_since.map(|t| t.elapsed()),
+        }
+    }
+
+    /// Tracks how long an active torrent has gone without knowing any peer.
+    fn update_lonely(&mut self) {
+        if !self.known.is_empty() || !self.peers.is_empty() {
+            self.found_peer = true;
+        }
+        let looking = !self.found_peer
+            && self.active()
+            && !self.pm.as_ref().is_some_and(|pm| pm.is_complete());
+        if !looking {
+            self.lonely_since = None;
+        } else if self.lonely_since.is_none() {
+            self.lonely_since = Some(Instant::now());
         }
     }
 
@@ -2207,6 +2275,7 @@ impl Actor {
             down_limit: self.limiter_down.rate(),
             up_limit: self.limiter_up.rate(),
             trackers: self.trackers.iter().map(|t| t.url.clone()).collect(),
+            awaiting_files: self.awaiting_files,
         }
     }
 }

@@ -59,6 +59,9 @@ impl ResumeData {
         if let Some(c) = self.completed_at {
             d.push(("done", Value::Int(c as i64)));
         }
+        if self.awaiting_files {
+            d.push(("choose", Value::Int(1)));
+        }
         Value::dict(d).encode()
     }
 
@@ -133,6 +136,11 @@ impl ResumeData {
                         .collect()
                 })
                 .unwrap_or_default(),
+            // Optional: records written before this field existed lack it.
+            awaiting_files: v
+                .get("choose")
+                .and_then(Value::as_int)
+                .is_some_and(|i| i != 0),
         };
         if r.torrent.is_none() && r.magnet.is_none() {
             return Err(ResumeError::Corrupt("source"));
@@ -165,6 +173,7 @@ mod tests {
             down_limit: 60,
             up_limit: 70,
             trackers: vec!["http://a.i2p/a".into()],
+            awaiting_files: true,
         };
         let back = ResumeData::from_bytes(&r.to_bytes()).unwrap();
         assert_eq!(format!("{r:?}"), format!("{back:?}"));

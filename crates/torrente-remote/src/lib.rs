@@ -218,6 +218,7 @@ impl Remote {
                         save_dir: None,
                         paused: false,
                         sequential: None,
+                        choose_files: false,
                     })
                     .await
                     .map(|_| ())

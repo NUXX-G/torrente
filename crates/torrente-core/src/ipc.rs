@@ -61,6 +61,10 @@ pub enum Request {
         id: String,
         on: bool,
     },
+    ChooseFiles {
+        id: String,
+        wanted: Vec<bool>,
+    },
     SetPrivacy {
         change: PrivacyChange,
     },
@@ -167,6 +171,7 @@ async fn dispatch(api: &dyn Api, req: Request) -> Reply {
             api.set_file_priority(&id, file, priority).await.map(ok)
         }
         Request::SetSequential { id, on } => api.set_sequential(&id, on).await.map(ok),
+        Request::ChooseFiles { id, wanted } => api.choose_files(&id, wanted).await.map(ok),
         Request::SetGlobalLimits { down, up } => api.set_global_limits(down, up).await.map(ok),
         Request::SetTorrentLimits { id, down, up } => {
             api.set_torrent_limits(&id, down, up).await.map(ok)
@@ -431,6 +436,13 @@ impl Api for IpcClient {
         })
         .await
     }
+    async fn choose_files(&self, id: &str, wanted: Vec<bool>) -> ApiResult<()> {
+        self.call_as(Request::ChooseFiles {
+            id: id.into(),
+            wanted,
+        })
+        .await
+    }
     async fn set_sequential(&self, id: &str, on: bool) -> ApiResult<()> {
         self.call_as(Request::SetSequential { id: id.into(), on })
             .await
@@ -603,6 +615,7 @@ mod tests {
                 save_dir: None,
                 paused: false,
                 sequential: None,
+                choose_files: false,
             })
             .await
             .unwrap();
