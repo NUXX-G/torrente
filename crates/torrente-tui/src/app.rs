@@ -1,6 +1,6 @@
 //! Application state and input handling (no drawing here).
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -10,10 +10,10 @@ use crossterm::event::{
 };
 use ratatui::layout::Rect;
 use torrente_core::api::{
-    AddRequest, AddSource, Api, Detail, Priority, PrivacyChange, QuarantineAction, QuarantineItem,
-    Status, TorrentInfo,
+    AddRequest, AddSource, Api, Detail, Net, Priority, PrivacyChange, QuarantineAction,
+    QuarantineItem, Status, TorrentInfo,
 };
-use torrente_core::config::{IdentityMode, TunnelProfile};
+use torrente_core::config::{ClearnetRoute, IdentityMode, TunnelProfile};
 
 use crate::auto::{RssState, ScheduleState, SearchState, Task};
 use crate::i18n::I18n;
@@ -123,6 +123,27 @@ pub enum Modal {
         field: u8,
         error: Option<String>,
     },
+    /// Move a torrent to the other network: offered after a while without peers on I2P
+    /// (`offer`), or asked for with the n key.
+    Network {
+        id: String,
+        name: String,
+        to: Net,
+        offer: bool,
+    },
+    /// Pick the files to download before the torrent starts.
+    Files {
+        id: String,
+        name: String,
+        files: Vec<(String, u64)>,
+        wanted: Vec<bool>,
+        sel: usize,
+    },
+    /// Address of the SOCKS5 proxy for the normal network.
+    Proxy {
+        input: String,
+        error: Option<String>,
+    },
     RssRemove {
         url: String,
     },
@@ -173,6 +194,10 @@ pub struct App {
     pub rss: RssState,
     pub schedule: ScheduleState,
     pub tasks: Vec<Task>,
+    /// Torrents already offered the normal network (the offer comes once).
+    pub offered: HashSet<String>,
+    /// Torrents whose file chooser was already shown.
+    pub asked_files: HashSet<String>,
 }
 
 impl App {
@@ -198,6 +223,8 @@ impl App {
             rss: RssState::default(),
             schedule: ScheduleState::default(),
             tasks: Vec::new(),
+            offered: HashSet::new(),
+            asked_files: HashSet::new(),
             message: None,
             connected: true,
             hits: Hits::default(),
@@ -301,6 +328,73 @@ impl App {
         if let Some(d) = &self.detail {
             self.file_sel = self.file_sel.min(d.files.len().saturating_sub(1));
         }
+        self.prompt_pending().await;
+    }
+
+    /// Opens, once per torrent, the dialogs that need the user: the file chooser, and the
+    /// offer of the normal network after a while without peers on I2P.
+    async fn prompt_pending(&mut self) {
+        if self.modal != Modal::None || (self.screen == Screen::Search && self.search.editing) {
+            return;
+        }
+        let waiting: Vec<(String, String)> = self
+            .torrents
+            .iter()
+            .filter(|t| t.awaiting_files && !self.asked_files.contains(&t.id))
+            .map(|t| (t.id.clone(), t.name.clone()))
+            .collect();
+        for (id, name) in waiting {
+            if self.open_file_chooser(&id, &name).await {
+                return;
+            }
+        }
+        let after = self
+            .status
+            .as_ref()
+            .map_or(0, |s| s.clearnet.offer_after_secs);
+        if after == 0 {
+            return;
+        }
+        let lonely = self.torrents.iter().find(|t| {
+            t.network == Net::I2p
+                && t.progress < 1.0
+                && t.no_peers_secs.is_some_and(|s| s >= after)
+                && !self.offered.contains(&t.id)
+        });
+        if let Some(t) = lonely {
+            let (id, name) = (t.id.clone(), t.name.clone());
+            self.offered.insert(id.clone());
+            self.modal = Modal::Network {
+                id,
+                name,
+                to: Net::Clear,
+                offer: true,
+            };
+        }
+    }
+
+    /// Shows the file chooser once the file list is known (magnets: after the metadata).
+    async fn open_file_chooser(&mut self, id: &str, name: &str) -> bool {
+        let Ok(d) = self.api.detail(id).await else {
+            return false;
+        };
+        if d.files.is_empty() {
+            return false;
+        }
+        self.asked_files.insert(id.to_owned());
+        let files: Vec<(String, u64)> = d
+            .files
+            .iter()
+            .map(|f| (f.path.display().to_string(), f.size))
+            .collect();
+        self.modal = Modal::Files {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            wanted: vec![true; files.len()],
+            files,
+            sel: 0,
+        };
+        true
     }
 
     fn select(&mut self, i: usize) {
@@ -356,14 +450,44 @@ impl App {
                     _ => Action::None,
                 }
             }
-            Event::Paste(text) => {
-                if let Modal::Add { input, .. } = &mut self.modal {
-                    input.push_str(text.trim());
-                }
-                Action::None
-            }
+            Event::Paste(text) => self.paste(&text).await,
             Event::Resize(..) => Action::None,
             _ => Action::None,
+        }
+    }
+
+    /// Pasted text, or a file dropped on the terminal (terminals paste its path): a magnet,
+    /// a .torrent file or an .i2p link is added at once.
+    async fn paste(&mut self, text: &str) -> Action {
+        let text = text.trim();
+        match &mut self.modal {
+            Modal::Add { input, .. } | Modal::Proxy { input, .. } => {
+                input.push_str(text);
+                return Action::None;
+            }
+            Modal::None => {}
+            _ => return Action::None,
+        }
+        if self.screen == Screen::Search && self.search.editing {
+            self.search.input.push_str(text);
+            return Action::None;
+        }
+        let item = clean_dropped(text);
+        if !addable(&item) {
+            return Action::None;
+        }
+        match self.add(&item).await {
+            Ok(name) => {
+                self.info(format!("{}: {name}", self.t("add.added")));
+                Action::Refresh
+            }
+            Err(e) => {
+                self.modal = Modal::Add {
+                    input: item,
+                    error: Some(e),
+                };
+                Action::None
+            }
         }
     }
 
@@ -445,6 +569,27 @@ impl App {
                 field,
                 ..
             } => return self.key_rss_add(k, url, include, field).await,
+            Modal::Network { id, to, offer, .. } => {
+                self.modal = Modal::None;
+                if matches!(
+                    k.code,
+                    KeyCode::Char('y' | 'Y' | 's' | 'S') | KeyCode::Enter
+                ) {
+                    let r = self.api.set_network(&id, to).await;
+                    self.report(r.map(|_| match to {
+                        Net::Clear => "net.moved_clear",
+                        Net::I2p => "net.moved_i2p",
+                    }));
+                    return Action::Refresh;
+                }
+                if offer {
+                    let m = self.t("net.keep_waiting").to_owned();
+                    self.info(m);
+                }
+                return Action::None;
+            }
+            Modal::Files { .. } => return self.key_files(k).await,
+            Modal::Proxy { input, .. } => return self.key_proxy(k, input).await,
             Modal::RssRemove { url } => {
                 self.modal = Modal::None;
                 if matches!(k.code, KeyCode::Char('y' | 'Y' | 's' | 'S')) {
@@ -517,6 +662,21 @@ impl App {
                     .await;
                 self.report(r.map(|_| "msg.identity_changed"));
                 Action::Refresh
+            }
+            KeyCode::Char('c') if self.screen == Screen::Settings => self.cycle_route().await,
+            KeyCode::Char('o') if self.screen == Screen::Settings => {
+                self.update_clearnet(|c| {
+                    c.offer_after_secs = if c.offer_after_secs == 0 { 60 } else { 0 };
+                })
+                .await;
+                Action::Refresh
+            }
+            KeyCode::Char('x') if self.screen == Screen::Settings => {
+                self.modal = Modal::Proxy {
+                    input: String::new(),
+                    error: None,
+                };
+                Action::None
             }
             KeyCode::Char('R') if self.screen == Screen::Settings => {
                 if self
@@ -736,6 +896,26 @@ impl App {
                 return Action::None;
             }
             KeyCode::Char('r') => self.api.recheck(&t.id).await.map(|_| "msg.recheck"),
+            KeyCode::Char('n') => {
+                let to = match t.network {
+                    Net::I2p => Net::Clear,
+                    Net::Clear => Net::I2p,
+                };
+                self.modal = Modal::Network {
+                    id: t.id.clone(),
+                    name: t.name.clone(),
+                    to,
+                    offer: false,
+                };
+                return Action::None;
+            }
+            KeyCode::Enter | KeyCode::Char('c') if t.awaiting_files => {
+                if !self.open_file_chooser(&t.id, &t.name).await {
+                    let m = self.t("files.waiting_metadata").to_owned();
+                    self.info(m);
+                }
+                return Action::None;
+            }
             KeyCode::Char('s') => {
                 let on = !t.sequential;
                 self.api.set_sequential(&t.id, on).await.map(|_| {
@@ -817,10 +997,159 @@ impl App {
         Action::None
     }
 
+    async fn key_files(&mut self, k: KeyEvent) -> Action {
+        let Modal::Files {
+            id,
+            name,
+            files,
+            mut wanted,
+            mut sel,
+        } = self.modal.clone()
+        else {
+            return Action::None;
+        };
+        let last = files.len().saturating_sub(1);
+        match k.code {
+            KeyCode::Up => sel = sel.saturating_sub(1),
+            KeyCode::Char('k') if self.vim => sel = sel.saturating_sub(1),
+            KeyCode::Down => sel = (sel + 1).min(last),
+            KeyCode::Char('j') if self.vim => sel = (sel + 1).min(last),
+            KeyCode::PageUp => sel = sel.saturating_sub(10),
+            KeyCode::PageDown => sel = (sel + 10).min(last),
+            KeyCode::Home => sel = 0,
+            KeyCode::End => sel = last,
+            KeyCode::Char(' ') => {
+                if let Some(w) = wanted.get_mut(sel) {
+                    *w = !*w;
+                }
+            }
+            KeyCode::Char('a') => wanted.iter_mut().for_each(|w| *w = true),
+            KeyCode::Char('n') => wanted.iter_mut().for_each(|w| *w = false),
+            KeyCode::Esc => {
+                self.modal = Modal::None;
+                let m = self.t("files.later").to_owned();
+                self.info(m);
+                return Action::None;
+            }
+            KeyCode::Enter => {
+                if !wanted.iter().any(|w| *w) {
+                    let m = self.t("files.none").to_owned();
+                    self.error(m);
+                } else {
+                    self.modal = Modal::None;
+                    let r = self.api.choose_files(&id, wanted).await;
+                    self.report(r.map(|_| "files.started"));
+                    return Action::Refresh;
+                }
+            }
+            _ => {}
+        }
+        self.modal = Modal::Files {
+            id,
+            name,
+            files,
+            wanted,
+            sel,
+        };
+        Action::None
+    }
+
+    async fn key_proxy(&mut self, k: KeyEvent, mut input: String) -> Action {
+        match k.code {
+            KeyCode::Esc => {
+                self.modal = Modal::None;
+                return Action::None;
+            }
+            KeyCode::Enter => {
+                let addr = input.trim().to_owned();
+                let r = self
+                    .apply_clearnet(|c| {
+                        c.proxy = (!addr.is_empty()).then(|| addr.clone());
+                        c.route = if addr.is_empty() {
+                            ClearnetRoute::Direct
+                        } else {
+                            ClearnetRoute::Proxy
+                        };
+                    })
+                    .await;
+                match r {
+                    Ok(()) => {
+                        self.modal = Modal::None;
+                        let m = self.t("clearnet.saved").to_owned();
+                        self.info(m);
+                        return Action::Refresh;
+                    }
+                    Err(e) => {
+                        self.modal = Modal::Proxy {
+                            input,
+                            error: Some(e),
+                        };
+                        return Action::None;
+                    }
+                }
+            }
+            KeyCode::Backspace => {
+                input.pop();
+            }
+            KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => input.clear(),
+            KeyCode::Char(c) => input.push(c),
+            _ => {}
+        }
+        self.modal = Modal::Proxy { input, error: None };
+        Action::None
+    }
+
+    /// Direct → proxy → Tor → direct. The proxy needs an address first.
+    async fn cycle_route(&mut self) -> Action {
+        let Ok(cfg) = self.api.clearnet_config().await else {
+            return Action::None;
+        };
+        let next = match cfg.route {
+            ClearnetRoute::Direct => ClearnetRoute::Proxy,
+            ClearnetRoute::Proxy => ClearnetRoute::Tor,
+            ClearnetRoute::Tor => ClearnetRoute::Direct,
+        };
+        if next == ClearnetRoute::Proxy && cfg.proxy.as_deref().is_none_or(str::is_empty) {
+            self.modal = Modal::Proxy {
+                input: String::new(),
+                error: None,
+            };
+            return Action::None;
+        }
+        self.update_clearnet(|c| c.route = next).await;
+        Action::Refresh
+    }
+
+    async fn update_clearnet(&mut self, change: impl FnOnce(&mut torrente_core::config::Clearnet)) {
+        let r = self.apply_clearnet(change).await;
+        match r {
+            Ok(()) => {
+                let m = self.t("clearnet.saved").to_owned();
+                self.info(m);
+            }
+            Err(e) => self.error(e),
+        }
+    }
+
+    async fn apply_clearnet(
+        &self,
+        change: impl FnOnce(&mut torrente_core::config::Clearnet),
+    ) -> Result<(), String> {
+        let mut cfg = self.api.clearnet_config().await.map_err(|e| e.0)?;
+        change(&mut cfg);
+        self.api.set_clearnet(cfg).await.map_err(|e| e.0)
+    }
+
     async fn add(&self, input: &str) -> Result<String, String> {
-        let input = input.trim_matches('"');
-        let source = if input.starts_with("magnet:") {
+        let input = clean_dropped(input);
+        let input = input.as_str();
+        let source = if input
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("magnet:"))
+        {
             AddSource::Magnet(input.to_owned())
+        } else if is_link(input) {
+            AddSource::Link(input.to_owned())
         } else if !input.is_empty() {
             let p = Path::new(input);
             if !p.is_file() {
@@ -837,7 +1166,7 @@ impl App {
                 save_dir: None,
                 paused: false,
                 sequential: None,
-                choose_files: false,
+                choose_files: true,
                 network: Default::default(),
             })
             .await
@@ -862,5 +1191,86 @@ impl App {
             Err(e) => self.error(format!("{}: {e}", self.t("msg.error"))),
         }
         Action::Refresh
+    }
+}
+
+/// A dropped file arrives as its path, sometimes quoted (`"C:\a b.torrent"`, `'/a b'`) or
+/// as a `file://` URL; pasted text is trimmed.
+pub(crate) fn clean_dropped(text: &str) -> String {
+    let t = text.trim();
+    let t = t.strip_prefix("& ").unwrap_or(t); // PowerShell drops `& 'path'`
+    let t = t
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| t.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(t);
+    if let Some(rest) = t.strip_prefix("file://") {
+        let path = rest
+            .strip_prefix('/')
+            .filter(|r| r.get(1..2) == Some(":"))
+            .unwrap_or(rest);
+        return percent_decode(path);
+    }
+    t.to_owned()
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let hex = std::str::from_utf8(&b[i + 1..i + 3]).ok();
+            if let Some(v) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_link(s: &str) -> bool {
+    let l = s.to_ascii_lowercase();
+    l.starts_with("http://") || l.starts_with("https://")
+}
+
+/// Whether pasted text is something to add: a magnet, a .torrent file or a web link.
+pub(crate) fn addable(s: &str) -> bool {
+    let l = s.to_ascii_lowercase();
+    if s.contains('\n') {
+        return false;
+    }
+    l.starts_with("magnet:?") || is_link(s) || (l.ends_with(".torrent") && Path::new(s).is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropped_paths_and_links() {
+        assert_eq!(
+            clean_dropped("  \"C:\\a b\\x.torrent\" "),
+            "C:\\a b\\x.torrent"
+        );
+        assert_eq!(
+            clean_dropped("'/home/u/a b.torrent'"),
+            "/home/u/a b.torrent"
+        );
+        assert_eq!(clean_dropped("& 'C:\\x.torrent'"), "C:\\x.torrent");
+        assert_eq!(
+            clean_dropped("file:///home/u/a%20b.torrent"),
+            "/home/u/a b.torrent"
+        );
+        assert_eq!(clean_dropped("file:///C:/t/x.torrent"), "C:/t/x.torrent");
+        assert!(addable("magnet:?xt=urn:btih:abc"));
+        assert!(addable("http://tracker2.postman.i2p/x.torrent"));
+        assert!(!addable("hello world"));
+        assert!(!addable("missing.torrent"));
+        assert!(!addable("magnet:?a\nmagnet:?b"));
     }
 }

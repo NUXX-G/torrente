@@ -8,7 +8,13 @@ use torrente_core::config::{Config, Language};
 use torrente_tui::app::{Modal, Screen, Tab};
 use torrente_tui::{new_app, snapshot, TuiOptions};
 
-struct Fake;
+/// `hybrid`: one torrent alone on I2P for two minutes and one waiting for the choice
+/// of its files; the calls received are recorded.
+#[derive(Default)]
+struct Fake {
+    hybrid: bool,
+    calls: std::sync::Mutex<Vec<String>>,
+}
 
 fn info() -> TorrentInfo {
     TorrentInfo {
@@ -72,18 +78,58 @@ impl Api for Fake {
             session_uptime_secs: None,
             schedule: None,
             remote: None,
-            clearnet: Default::default(),
+            clearnet: ClearnetStatus {
+                route: "direct".into(),
+                offer_after_secs: 60,
+                ..Default::default()
+            },
         })
     }
     async fn list(&self) -> ApiResult<Vec<TorrentInfo>> {
-        Ok(vec![
+        let mut v = vec![
             info(),
             TorrentInfo {
                 state: State::Seeding,
                 progress: 1.0,
                 ..info()
             },
-        ])
+        ];
+        if self.hybrid {
+            v.push(TorrentInfo {
+                id: "cd".repeat(20),
+                name: "Lonely torrent".into(),
+                peers: 0,
+                known_peers: 0,
+                no_peers_secs: Some(120),
+                ..info()
+            });
+            v.push(TorrentInfo {
+                id: "ef".repeat(20),
+                name: "Waiting torrent".into(),
+                state: State::Paused,
+                awaiting_files: true,
+                ..info()
+            });
+        } else {
+            for t in &mut v {
+                t.no_peers_secs = None;
+            }
+        }
+        Ok(v)
+    }
+    async fn set_network(&self, id: &str, net: Net) -> ApiResult<()> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("net {id} {}", net.as_str()));
+        Ok(())
+    }
+    async fn choose_files(&self, id: &str, wanted: Vec<bool>) -> ApiResult<()> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("files {id} {wanted:?}"));
+        Ok(())
     }
     async fn detail(&self, _: &str) -> ApiResult<Detail> {
         Ok(Detail {
@@ -284,15 +330,17 @@ async fn renders_everything_at_many_sizes() {
             opts.language = lang;
             opts.ascii = ascii;
             opts.vim = true;
-            let mut app = new_app(Arc::new(Fake), &opts);
+            let mut app = new_app(Arc::new(Fake::default()), &opts);
             for screen in [Screen::Quarantine, Screen::Rss, Screen::Scheduler] {
                 app.screen = screen;
                 app.refresh().await;
             }
             app.search.input = "a very long query ".repeat(10);
-            app.search.results =
-                std::iter::repeat_n(Fake.search("x").await.unwrap().results[0].clone(), 50)
-                    .collect();
+            app.search.results = std::iter::repeat_n(
+                Fake::default().search("x").await.unwrap().results[0].clone(),
+                50,
+            )
+            .collect();
             app.search.done = true;
             for screen in Screen::ALL {
                 app.screen = screen;
@@ -327,6 +375,31 @@ async fn renders_everything_at_many_sizes() {
                             field: 1,
                             error: Some("bad".into()),
                         },
+                        Modal::Network {
+                            id: "x".into(),
+                            name: "y".into(),
+                            to: Net::Clear,
+                            offer: true,
+                        },
+                        Modal::Network {
+                            id: "x".into(),
+                            name: "y".into(),
+                            to: Net::I2p,
+                            offer: false,
+                        },
+                        Modal::Files {
+                            id: "x".into(),
+                            name: "y".into(),
+                            files: (0..40)
+                                .map(|i| (format!("dir/file {i}.bin"), 1 << 20))
+                                .collect(),
+                            wanted: vec![true; 40],
+                            sel: 39,
+                        },
+                        Modal::Proxy {
+                            input: "127.0.0.1:9050".into(),
+                            error: Some("bad".into()),
+                        },
                         Modal::RssRemove {
                             url: "http://x.i2p/rss".into(),
                         },
@@ -347,7 +420,7 @@ async fn renders_everything_at_many_sizes() {
 async fn shows_kill_switch_help_and_rows() {
     let mut opts = TuiOptions::from_config(&Config::default(), true);
     opts.language = Language::En;
-    let mut app = new_app(Arc::new(Fake), &opts);
+    let mut app = new_app(Arc::new(Fake::default()), &opts);
     app.refresh().await;
     let text = snapshot::to_text(&snapshot::render(&mut app, 140, 40));
     assert!(text.contains("BLOCKING"), "{text}");
@@ -362,7 +435,7 @@ async fn shows_kill_switch_help_and_rows() {
 async fn settings_and_profile_chooser() {
     let mut opts = TuiOptions::from_config(&Config::default(), true);
     opts.language = Language::Es;
-    let mut app = new_app(Arc::new(Fake), &opts);
+    let mut app = new_app(Arc::new(Fake::default()), &opts);
     app.refresh().await;
     app.screen = Screen::Settings;
     let text = snapshot::to_text(&snapshot::render(&mut app, 110, 34));
@@ -371,6 +444,8 @@ async fn settings_and_profile_chooser() {
     assert!(text.contains("Identidad I2P"));
     assert!(text.contains("Cifrado del estado"));
     assert!(text.contains("Qué afecta a la velocidad"));
+    assert!(text.contains("Red normal"), "{text}");
+    assert!(text.contains("cerrada (ningún torrent la usa)"), "{text}");
     app.modal = Modal::Profile { sel: 2 };
     let text = snapshot::to_text(&snapshot::render(&mut app, 110, 34));
     println!("{text}");
@@ -382,7 +457,7 @@ async fn settings_and_profile_chooser() {
 async fn quarantine_screen_shows_verdicts() {
     let mut opts = TuiOptions::from_config(&Config::default(), true);
     opts.language = Language::En;
-    let mut app = new_app(Arc::new(Fake), &opts);
+    let mut app = new_app(Arc::new(Fake::default()), &opts);
     app.screen = Screen::Quarantine;
     app.refresh().await;
     let text = snapshot::to_text(&snapshot::render(&mut app, 130, 34));
@@ -414,7 +489,7 @@ async fn search_rss_and_schedule_screens() {
     use crossterm::event::KeyCode;
     let mut opts = TuiOptions::from_config(&Config::default(), true);
     opts.language = Language::En;
-    let mut app = new_app(Arc::new(Fake), &opts);
+    let mut app = new_app(Arc::new(Fake::default()), &opts);
     app.refresh().await;
 
     // F2 opens the search with the cursor in the box; typing goes there, not to shortcuts.
@@ -459,7 +534,7 @@ async fn search_rss_and_schedule_screens() {
 async fn alt_digits_switch_screens_like_f_keys() {
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     let opts = TuiOptions::from_config(&Config::default(), true);
-    let mut app = new_app(Arc::new(Fake), &opts);
+    let mut app = new_app(Arc::new(Fake::default()), &opts);
     let alt = |c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT));
     app.handle(alt('4')).await;
     assert_eq!(app.screen, Screen::Quarantine);
@@ -471,4 +546,90 @@ async fn alt_digits_switch_screens_like_f_keys() {
     app.handle(key(KeyCode::Char('2'))).await;
     assert_eq!(app.screen, Screen::Torrents);
     assert_eq!(app.tab, Tab::ALL[1]);
+}
+
+#[tokio::test]
+async fn offers_the_normal_network_and_asks_for_files() {
+    use crossterm::event::KeyCode;
+    let fake = Arc::new(Fake {
+        hybrid: true,
+        ..Fake::default()
+    });
+    let mut opts = TuiOptions::from_config(&Config::default(), true);
+    opts.language = Language::Es;
+    let mut app = new_app(fake.clone(), &opts);
+    app.refresh().await;
+    // First the files of the waiting torrent.
+    assert!(matches!(app.modal, Modal::Files { .. }), "{:?}", app.modal);
+    let text = snapshot::to_text(&snapshot::render(&mut app, 120, 34));
+    assert!(text.contains("Elige los archivos"), "{text}");
+    assert!(text.contains("2 de 2 archivos"), "{text}");
+    app.handle(key(KeyCode::Char(' '))).await;
+    let text = snapshot::to_text(&snapshot::render(&mut app, 120, 34));
+    assert!(text.contains("1 de 2 archivos"), "{text}");
+    app.handle(key(KeyCode::Enter)).await;
+    assert_eq!(
+        fake.calls.lock().unwrap().last().unwrap(),
+        &format!("files {} [false, true]", "ef".repeat(20))
+    );
+    // Then, once, the normal network for the lonely torrent.
+    app.refresh().await;
+    assert!(
+        matches!(
+            &app.modal,
+            Modal::Network {
+                offer: true,
+                to: Net::Clear,
+                ..
+            }
+        ),
+        "{:?}",
+        app.modal
+    );
+    let text = snapshot::to_text(&snapshot::render(&mut app, 120, 40));
+    assert!(text.contains("Nadie en I2P"), "{text}");
+    assert!(text.contains("verán tu IP real"), "{text}");
+    app.handle(key(KeyCode::Char('n'))).await;
+    assert_eq!(app.modal, Modal::None);
+    app.refresh().await;
+    assert_eq!(app.modal, Modal::None, "the offer comes only once");
+    assert!(fake
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|c| !c.starts_with("net")));
+    // The n key moves it by hand.
+    let i = app
+        .torrents
+        .iter()
+        .position(|t| t.name == "Lonely torrent")
+        .unwrap();
+    for _ in 0..i {
+        app.handle(key(KeyCode::Down)).await;
+    }
+    app.handle(key(KeyCode::Char('n'))).await;
+    app.handle(key(KeyCode::Char('s'))).await;
+    assert_eq!(
+        fake.calls.lock().unwrap().last().unwrap(),
+        &format!("net {} clear", "cd".repeat(20))
+    );
+}
+
+#[tokio::test]
+async fn pasting_a_magnet_adds_it() {
+    let mut opts = TuiOptions::from_config(&Config::default(), true);
+    opts.language = Language::En;
+    let mut app = new_app(Arc::new(Fake::default()), &opts);
+    app.refresh().await;
+    app.handle(crossterm::event::Event::Paste(
+        " magnet:?xt=urn:btih:abab ".into(),
+    ))
+    .await;
+    assert_eq!(app.modal, Modal::None);
+    assert!(app.visible_message().unwrap().0.contains("id"));
+    // Random text is ignored.
+    app.handle(crossterm::event::Event::Paste("hello".into()))
+        .await;
+    assert_eq!(app.modal, Modal::None);
 }

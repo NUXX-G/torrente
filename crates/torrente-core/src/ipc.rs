@@ -65,6 +65,7 @@ pub enum Request {
         id: String,
         net: crate::api::Net,
     },
+    ClearnetConfig,
     SetClearnet {
         cfg: crate::config::Clearnet,
     },
@@ -180,6 +181,7 @@ async fn dispatch(api: &dyn Api, req: Request) -> Reply {
         Request::SetSequential { id, on } => api.set_sequential(&id, on).await.map(ok),
         Request::ChooseFiles { id, wanted } => api.choose_files(&id, wanted).await.map(ok),
         Request::SetNetwork { id, net } => api.set_network(&id, net).await.map(ok),
+        Request::ClearnetConfig => api.clearnet_config().await.map(ok),
         Request::SetClearnet { cfg } => api.set_clearnet(cfg).await.map(ok),
         Request::SetGlobalLimits { down, up } => api.set_global_limits(down, up).await.map(ok),
         Request::SetTorrentLimits { id, down, up } => {
@@ -448,6 +450,9 @@ impl Api for IpcClient {
     async fn set_network(&self, id: &str, net: crate::api::Net) -> ApiResult<()> {
         self.call_as(Request::SetNetwork { id: id.into(), net })
             .await
+    }
+    async fn clearnet_config(&self) -> ApiResult<crate::config::Clearnet> {
+        self.call_as(Request::ClearnetConfig).await
     }
     async fn set_clearnet(&self, cfg: crate::config::Clearnet) -> ApiResult<()> {
         self.call_as(Request::SetClearnet { cfg }).await

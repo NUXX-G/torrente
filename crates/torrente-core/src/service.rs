@@ -806,6 +806,10 @@ impl Api for Service {
         Ok(())
     }
 
+    async fn clearnet_config(&self) -> ApiResult<crate::config::Clearnet> {
+        Ok(self.config().clearnet)
+    }
+
     async fn set_clearnet(&self, cfg: crate::config::Clearnet) -> ApiResult<()> {
         self.update_config(|c| c.clearnet = cfg).await?;
         let mut s = self.engine.settings();

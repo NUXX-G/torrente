@@ -551,6 +551,10 @@ pub trait Api: Send + Sync {
     async fn set_network(&self, _id: &str, _net: Net) -> ApiResult<()> {
         Err(ApiError::new("not supported"))
     }
+    /// The [clearnet] settings in force.
+    async fn clearnet_config(&self) -> ApiResult<crate::config::Clearnet> {
+        Err(ApiError::new("not supported"))
+    }
     /// Replaces the [clearnet] settings (validated, saved; the normal network is rebuilt).
     async fn set_clearnet(&self, _cfg: crate::config::Clearnet) -> ApiResult<()> {
         Err(ApiError::new("not supported"))

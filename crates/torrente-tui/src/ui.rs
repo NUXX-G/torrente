@@ -54,6 +54,19 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             error,
         } => crate::ui_auto::rss_add_dialog(f, app, &url, &include, field, error.as_deref()),
         Modal::RssRemove { url } => crate::ui_auto::rss_remove_dialog(f, app, &url),
+        Modal::Network {
+            name, to, offer, ..
+        } => crate::ui_net::network_dialog(f, app, &name, to, offer),
+        Modal::Files {
+            name,
+            files,
+            wanted,
+            sel,
+            ..
+        } => crate::ui_net::files_dialog(f, app, &name, &files, &wanted, sel),
+        Modal::Proxy { input, error } => {
+            crate::ui_net::proxy_dialog(f, app, &input, error.as_deref())
+        }
     }
 }
 
@@ -305,6 +318,7 @@ fn settings_screen(f: &mut Frame, app: &App, area: Rect) {
             format!("  {}", app.t("settings.remote_help")),
             t.style(t.dim),
         ));
+        lines.extend(crate::ui_net::settings_lines(app, &st.clearnet));
     }
     lines.push(Line::raw(""));
     lines.push(Line::styled(app.t("settings.speed").to_owned(), t.title()));
@@ -538,6 +552,9 @@ fn torrent_list(f: &mut Frame, app: &mut App, area: Rect) {
     if medium {
         cols.push(("col.eta", Constraint::Length(9)));
     }
+    if medium {
+        cols.push(("col.net", Constraint::Length(8)));
+    }
     cols.push(("col.state", Constraint::Length(12)));
     if wide {
         cols.push(("col.scan", Constraint::Length(8)));
@@ -573,6 +590,7 @@ fn torrent_row<'a>(app: &App, t: &TorrentInfo, cols: &[(&str, Constraint)]) -> R
             "col.peers" => format!("{}/{}", t.peers, t.known_peers),
             "col.ratio" => format!("{:.2}", t.ratio),
             "col.eta" => fmt::eta(t.eta_secs, &app.i18n),
+            "col.net" => crate::ui_net::net_label(app, t.network),
             "col.state" => {
                 let mut s = app.t(t.state.key()).to_owned();
                 if t.state == State::Checking {
@@ -594,6 +612,9 @@ fn torrent_row<'a>(app: &App, t: &TorrentInfo, cols: &[(&str, Constraint)]) -> R
             "col.down" => app.theme.style(app.theme.down),
             "col.up" => app.theme.style(app.theme.up),
             "col.progress" if t.progress >= 1.0 => app.theme.style(app.theme.ok),
+            "col.net" if t.network == torrente_core::api::Net::Clear => {
+                app.theme.style(app.theme.warn)
+            }
             _ => app.theme.base(),
         };
         Cell::from(text).style(style)
@@ -809,6 +830,7 @@ fn detail(f: &mut Frame, app: &mut App, area: Rect) {
                 "info.hash",
                 "info.saved_in",
                 "info.pieces",
+                "info.network",
                 "info.sequential",
                 "info.downloaded",
                 "info.uploaded",
@@ -840,6 +862,7 @@ fn detail(f: &mut Frame, app: &mut App, area: Rect) {
                     "info.pieces",
                     format!("{} × {}", d.num_pieces, fmt::bytes(d.piece_length)),
                 ),
+                kv("info.network", crate::ui_net::net_label(app, t.network)),
                 kv("info.sequential", yes_no(t.sequential)),
                 kv("info.downloaded", fmt::bytes(t.downloaded)),
                 kv("info.uploaded", fmt::bytes(t.uploaded)),
@@ -1045,6 +1068,28 @@ fn status_bar(f: &mut Frame, app: &App, area: Rect) {
                 ));
             }
             spans.push(sep.clone());
+            let c = &st.clearnet;
+            if c.active || c.torrents > 0 {
+                spans.push(Span::styled(
+                    format!("{}: ", app.t("status.clearnet")),
+                    t.style(t.dim),
+                ));
+                let route = app
+                    .i18n
+                    .t(&format!("clearnet.route_{}", c.route))
+                    .to_owned();
+                let (text, color) = if !c.active {
+                    (app.t("clearnet.closed").to_owned(), t.dim)
+                } else if !c.online {
+                    (format!("{route} · {}", app.t("status.ks_engaged")), t.err)
+                } else if c.route == "direct" && c.bind_address.is_none() {
+                    (format!("{route} · {}", app.t("status.ip_visible")), t.warn)
+                } else {
+                    (route, t.ok)
+                };
+                spans.push(Span::styled(text, t.style(color)));
+                spans.push(sep.clone());
+            }
             let (da, ua) = t.arrows();
             spans.push(Span::styled(
                 format!(
@@ -1139,6 +1184,7 @@ fn help(f: &mut Frame, app: &App) {
         "help.prio",
         "help.queue",
         "help.announce",
+        "help.network",
         "help.screens",
         "help.quarantine",
         "help.search",
