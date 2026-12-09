@@ -122,10 +122,54 @@ impl Tor {
         }
     }
 
+    /// Starts Tor now (instead of on the first connection).
+    pub async fn bootstrap(&self) -> Result<(), TorError> {
+        self.client().await.map(|_| ())
+    }
+
+    /// A connector whose streams never share circuits with any other connector's (or with
+    /// [`Tor::connect`]'s), so unrelated traffic cannot be linked by a relay.
+    pub fn isolated(&self) -> IsolatedTor {
+        IsolatedTor {
+            tor: self.clone(),
+            token: arti_client::IsolationToken::new(),
+        }
+    }
+
     /// Drops the client (its circuits close). The next connection bootstraps again.
     pub async fn stop(&self) {
         *self.inner.client.lock().await = None;
         self.inner.status.send_replace(TorStatus::Off);
+    }
+}
+
+/// Tor streams in their own isolation group (see [`Tor::isolated`]).
+#[derive(Clone)]
+pub struct IsolatedTor {
+    tor: Tor,
+    token: arti_client::IsolationToken,
+}
+
+impl IsolatedTor {
+    pub fn tor(&self) -> &Tor {
+        &self.tor
+    }
+
+    /// Opens a stream to `host:port` (resolved by the exit relay) in this group.
+    pub async fn connect(&self, host: &str, port: u16) -> Result<TorStream, TorError> {
+        let client = self.tor.client().await?;
+        let mut prefs = arti_client::StreamPrefs::new();
+        prefs.set_isolation(self.token);
+        match tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            client.connect_with_prefs((host, port), &prefs),
+        )
+        .await
+        {
+            Err(_) => Err(TorError::Connect("timed out".into())),
+            Ok(Err(e)) => Err(TorError::Connect(e.to_string())),
+            Ok(Ok(s)) => Ok(s),
+        }
     }
 }
 
