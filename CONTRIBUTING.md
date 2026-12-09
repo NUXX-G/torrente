@@ -1,16 +1,27 @@
 # Contributing to Torrente
 
-Thank you for helping. Torrente has one job: BitTorrent **only** over I2P, with privacy first.
-Every change is judged in this order: **privacy > security > speed > comfort**.
+Thank you for helping. Torrente aims to give as much privacy and security as possible while
+downloading everything the user asks for: I2P first, the normal network only for the
+torrents the user moves there. Every change is judged in this order:
+**privacy > security > speed > comfort**.
 
 ## Ground rules
 
-- **No traffic outside I2P.** BitTorrent traffic goes through the router's SAM bridge only:
-  no hybrid mode, no clearnet fallback, no internet DNS, no IPv4/IPv6 peers, no non-`.i2p`
-  trackers. The only connections outside I2P are the opt-in antimalware hash lookups and the
+- **I2P first, the normal network only by the user's choice.** A torrent on I2P talks only
+  to the router's SAM bridge: no internet DNS, no IP peers, no non-`.i2p` trackers. A
+  torrent reaches the normal network only after the user moves it there, and never uses both
+  networks at once. Nothing may move a torrent on its own, fall back silently, or link the
+  two identities.
+- **On the normal network, only the user's route.** Every connection goes through the
+  configured route (direct, bound address, SOCKS5 proxy or Tor). No UPnP, NAT-PMP or local
+  peer discovery, no client name in the peer ID.
+- **Nothing runs while Torrente is closed.** No service, autostart, tray process or port left
+  open; the normal network is open only while a torrent uses it.
+- Outside BitTorrent, the only connections are the opt-in antimalware hash lookups and the
   manual `torrente update`, both over Tor by default. A pull request that adds any other
   outgoing connection will not be merged.
-- **The kill switch is not optional.** When the SAM session drops, all traffic stops.
+- **The kill switches are not optional.** When the SAM session drops, I2P traffic stops;
+  when the normal network's route fails, its traffic stops.
 - **No telemetry**, no crash reporting, no "anonymous statistics".
 - **Never open or execute downloaded files.**
 - `#![forbid(unsafe_code)]` in every crate.

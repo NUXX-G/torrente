@@ -6750,7 +6750,7 @@ dependencies = [
 
 [[package]]
 name = "torrente"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -6770,7 +6770,7 @@ dependencies = [
 
 [[package]]
 name = "torrente-bt"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -6799,7 +6799,7 @@ dependencies = [
 
 [[package]]
 name = "torrente-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "async-trait",
@@ -6836,7 +6836,7 @@ dependencies = [
 
 [[package]]
 name = "torrente-http"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "thiserror 2.0.21",
@@ -6846,7 +6846,7 @@ dependencies = [
 
 [[package]]
 name = "torrente-i2pd"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "tempfile",
  "thiserror 2.0.21",
@@ -6857,7 +6857,7 @@ dependencies = [
 
 [[package]]
 name = "torrente-remote"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "async-trait",
@@ -6875,7 +6875,7 @@ dependencies = [
 
 [[package]]
 name = "torrente-sam"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "data-encoding",
  "rand 0.9.5",
@@ -6887,7 +6887,7 @@ dependencies = [
 
 [[package]]
 name = "torrente-scan"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "hex",
@@ -6908,7 +6908,7 @@ dependencies = [
 
 [[package]]
 name = "torrente-tor"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arti-client",
  "thiserror 2.0.21",
@@ -6919,7 +6919,7 @@ dependencies = [
 
 [[package]]
 name = "torrente-tui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "crossterm",

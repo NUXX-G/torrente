@@ -19,9 +19,16 @@ What to expect:
 
 ## Especially interesting
 
-- Anything that sends traffic outside the I2P router's SAM bridge (or Tor, for the opt-in
-  features), reveals the user's IP address, or resolves internet DNS.
-- The kill switch not stopping traffic when the router or session goes down.
+- For a torrent on I2P: anything that sends traffic outside the router's SAM bridge (or Tor,
+  for the opt-in features), reveals the user's IP address, or resolves internet DNS.
+- A torrent reaching the normal network without the user's choice, or using both networks
+  at once; anything that links the I2P identity to the normal-network one (for example,
+  probing from the normal network whether a torrent is open on I2P).
+- On the normal network: traffic that bypasses the configured route (bound address, proxy or
+  Tor), names resolved locally when they should go through the proxy, connections to local
+  network addresses, ports left open when no torrent uses it.
+- A kill switch not stopping traffic when the router, the session or the route goes down.
+- Anything of Torrente that keeps running, or keeps a port open, after it exits.
 - Bypassing the quarantine, path traversal when writing downloaded files, or anything that
   opens or executes downloaded content.
 - Remote control: authentication, CSRF, session handling.

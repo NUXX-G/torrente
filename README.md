@@ -177,7 +177,6 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 | Windows (winget) | `winget install Torrente.Torrente` (pending review in winget-pkgs; until then use Scoop or the install script). winget installs the I2P router from its own official package, `PurpleI2P.i2pd`, which adds no autostart and no service |
 | Debian, Ubuntu | download `torrente_<version>_amd64.deb` (or `arm64`) from [Releases](https://github.com/NUXX-G/torrente/releases), then `sudo apt install ./torrente_*.deb` |
 | Fedora, openSUSE | download the `.rpm` from [Releases](https://github.com/NUXX-G/torrente/releases), then `sudo dnf install ./torrente-*.rpm` |
-| Arch Linux (AUR) | `torrente-bin`, coming soon; until then use the install script |
 | Rust (cargo) | `cargo install --locked --git https://github.com/NUXX-G/torrente torrente` |
 
 > With `cargo install` you get only the `torrente` binary. For I2P you also need a router:
