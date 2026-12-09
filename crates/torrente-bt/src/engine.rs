@@ -7,6 +7,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use tokio::io::AsyncReadExt;
 use tokio::sync::{broadcast, oneshot, watch};
 
 use crate::clear_dht::PeerSearch;
@@ -61,6 +62,8 @@ pub struct EngineSettings {
     pub clear_default_trackers: Vec<String>,
     /// Peer exchange on the normal network (ut_pex).
     pub clear_pex: bool,
+    /// Encryption of normal-network connections (MSE).
+    pub clear_encryption: crate::mse::Policy,
     /// Peer connection timeout on the normal network (I2P tunnels need much longer).
     pub clear_connect_timeout: Duration,
 }
@@ -84,6 +87,7 @@ impl Default for EngineSettings {
             add_default_trackers: true,
             clear_default_trackers: Vec::new(),
             clear_pex: true,
+            clear_encryption: crate::mse::Policy::Prefer,
             clear_connect_timeout: Duration::from_secs(15),
         }
     }
@@ -515,15 +519,31 @@ impl Engine {
                             continue; // too many half-open connections: drop this one
                         };
                         let torrents = torrents.clone();
+                        let policy = shared.settings().clear_encryption;
                         tokio::spawn(async move {
                             let _permit = permit;
                             let _guard = Defer(Some(release));
-                            let hs = tokio::time::timeout(
-                                INCOMING_HANDSHAKE_TIMEOUT,
-                                wire::read_handshake(&mut stream),
-                            )
+                            let hs = tokio::time::timeout(INCOMING_HANDSHAKE_TIMEOUT, async {
+                                if net == Network::Clear {
+                                    // Encrypted (MSE) or plain, as the policy allows.
+                                    let mut first = [0u8; 20];
+                                    stream.read_exact(&mut first).await?;
+                                    let known = |r: &[u8; 20]| {
+                                        torrents
+                                            .read()
+                                            .expect("torrents lock")
+                                            .keys()
+                                            .find(|h| &crate::mse::req2_hash(h) == r)
+                                            .copied()
+                                    };
+                                    stream =
+                                        crate::mse::accept(stream, first, known, policy).await?;
+                                }
+                                let hs = wire::read_handshake(&mut stream).await?;
+                                Ok::<_, std::io::Error>((stream, hs))
+                            })
                             .await;
-                            let Ok(Ok(hs)) = hs else { return };
+                            let Ok(Ok((stream, hs))) = hs else { return };
                             let handle = torrents
                                 .read()
                                 .expect("torrents lock")

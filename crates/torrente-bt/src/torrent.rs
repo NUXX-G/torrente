@@ -1885,13 +1885,38 @@ impl Actor {
             let tx = self.internal_tx.clone();
             let id = self.id;
             let our_id = self.our_id();
+            let net = self.network;
+            let policy = s.clear_encryption;
             tokio::spawn(async move {
-                let res = async {
-                    let mut s = tokio::time::timeout(timeout, transport.connect(&addr))
+                let dial = || async {
+                    tokio::time::timeout(timeout, transport.connect(&addr))
                         .await
                         .map_err(|_| {
                             std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timeout")
-                        })??;
+                        })?
+                };
+                let res = async {
+                    let mut s = dial().await?;
+                    if net == Network::Clear {
+                        // Encrypted first; plain only if the policy allows and the peer
+                        // could not encrypt (a fresh connection: the failed one is spent).
+                        let enc = tokio::time::timeout(
+                            Duration::from_secs(20),
+                            crate::mse::initiate(s, &id, policy),
+                        )
+                        .await;
+                        s = match enc {
+                            Ok(Ok(s)) => s,
+                            _ if policy == crate::mse::Policy::Prefer => dial().await?,
+                            Ok(Err(e)) => return Err(e),
+                            Err(_) => {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "encryption handshake timeout",
+                                ))
+                            }
+                        };
+                    }
                     let hs = peer::handshake_outgoing(&mut s, id, our_id).await?;
                     Ok::<_, std::io::Error>((s, hs))
                 }

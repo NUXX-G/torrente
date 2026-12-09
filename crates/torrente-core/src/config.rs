@@ -283,6 +283,8 @@ pub struct BitTorrent {
     pub dht: bool,
     pub pex: bool,
     pub udp_trackers: bool,
+    /// Hides what is transferred from whoever watches the line; peers still see the address.
+    pub encryption: ClearnetEncryption,
     pub sequential_by_default: bool,
     /// Write cache per torrent, in MiB.
     pub write_cache_mib: u32,
@@ -307,6 +309,7 @@ impl Default for BitTorrent {
             dht: true,
             pex: true,
             udp_trackers: true,
+            encryption: ClearnetEncryption::Prefer,
             sequential_by_default: false,
             write_cache_mib: 16,
             preallocate: true,
@@ -326,6 +329,17 @@ pub enum ClearnetRoute {
     Proxy,
     /// Through Tor. Slow and TCP only; peers see a Tor exit instead of your IP.
     Tor,
+}
+
+/// Encryption of normal-network connections (MSE, what common clients speak).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ClearnetEncryption {
+    /// Encrypted whenever the peer can, plain otherwise.
+    #[default]
+    Prefer,
+    /// Encrypted connections only (fewer peers).
+    Require,
 }
 
 /// The normal network: used only for the torrents the user moves there (Torrente offers it
@@ -350,6 +364,8 @@ pub struct Clearnet {
     pub dht: bool,
     pub pex: bool,
     pub udp_trackers: bool,
+    /// Hides what is transferred from whoever watches the line; peers still see the address.
+    pub encryption: ClearnetEncryption,
     /// Trackers for torrents moved to the normal network that have none of their own.
     pub trackers: Vec<String>,
     /// Allow peers and trackers with private / local addresses (LAN).
@@ -368,6 +384,7 @@ impl Default for Clearnet {
             dht: true,
             pex: true,
             udp_trackers: true,
+            encryption: ClearnetEncryption::Prefer,
             trackers: DEFAULT_CLEARNET_TRACKERS
                 .iter()
                 .map(|s| s.to_string())

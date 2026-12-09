@@ -815,6 +815,7 @@ impl Api for Service {
         let mut s = self.engine.settings();
         s.clear_default_trackers = self.config().clearnet.trackers;
         s.clear_pex = self.config().clearnet.pex;
+        s.clear_encryption = torrents::clear_policy(self.config().clearnet.encryption);
         self.engine.set_settings(s);
         self.clear.restart.send_modify(|g| *g += 1);
         Ok(())

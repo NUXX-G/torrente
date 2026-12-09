@@ -37,6 +37,7 @@ pub fn engine_settings(cfg: &Config) -> EngineSettings {
         add_default_trackers: bt.add_default_trackers_to_magnets,
         clear_default_trackers: cfg.clearnet.trackers.clone(),
         clear_pex: cfg.clearnet.pex,
+        clear_encryption: clear_policy(cfg.clearnet.encryption),
         clear_connect_timeout: Duration::from_secs(15),
     }
 }
@@ -156,6 +157,14 @@ pub fn spawn_autosave(
             }
         }
     })
+}
+
+/// The engine's encryption policy for the normal network.
+pub fn clear_policy(e: crate::config::ClearnetEncryption) -> torrente_bt::mse::Policy {
+    match e {
+        crate::config::ClearnetEncryption::Prefer => torrente_bt::mse::Policy::Prefer,
+        crate::config::ClearnetEncryption::Require => torrente_bt::mse::Policy::Require,
+    }
 }
 
 #[cfg(test)]

@@ -273,3 +273,63 @@ async fn i2p_torrents_ignore_normal_network_connections() {
     .await;
     assert!(!matches!(r, Ok(Ok(_))), "no answer from an I2P torrent");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn encryption_required_refuses_plain_peers() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let i2p = MemoryNetwork::new();
+    let files = vec![("z.bin", data(90_000, 5))];
+    let meta = Arc::new(Metainfo::from_bytes(&make_torrent(&files, 16 * 1024, None)).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    write_files(dir.path(), &files);
+    let strict = EngineSettings {
+        clear_encryption: torrente_bt::mse::Policy::Require,
+        ..settings()
+    };
+    let t = clear().await;
+    let port = t.listen_port().unwrap();
+    let seeder = Engine::new(i2p.node(6), strict.clone());
+    seeder.set_clear_transport(Some(t));
+    let mut opts = AddOptions::new(dir.path().into());
+    opts.network = Network::Clear;
+    seeder.add(Source::Metainfo(meta.clone()), opts).unwrap();
+    wait_for(&seeder, |s| s.state == TorrentState::Seeding, 20).await;
+
+    // A plain BitTorrent handshake gets no answer.
+    let mut raw = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let hs = torrente_bt::wire::Handshake {
+        reserved: [0; 8],
+        info_hash: meta.info_hash,
+        peer_id: [b'R'; 20],
+    };
+    raw.write_all(&hs.encode()).await.unwrap();
+    let mut buf = [0u8; 68];
+    let r = tokio::time::timeout(Duration::from_secs(5), raw.read(&mut buf)).await;
+    assert!(
+        matches!(r, Ok(Ok(0)) | Ok(Err(_))),
+        "closed without a reply: {r:?}"
+    );
+
+    // An engine that prefers encryption gets the data, encrypted.
+    let leech_dir = tempfile::tempdir().unwrap();
+    let leecher = Engine::new(i2p.node(7), settings());
+    leecher.set_clear_transport(Some(clear().await));
+    let mut opts = AddOptions::new(leech_dir.path().into());
+    opts.network = Network::Clear;
+    let id = leecher.add(Source::Metainfo(meta.clone()), opts).unwrap();
+    leecher
+        .add_peers(
+            id,
+            vec![PeerAddr::Ip(SocketAddr::from(([127, 0, 0, 1], port)))],
+            PeerSource::Manual,
+        )
+        .await
+        .unwrap();
+    wait_for(&leecher, |s| s.progress >= 1.0, 60).await;
+    assert_eq!(
+        std::fs::read(leech_dir.path().join("set/z.bin")).unwrap(),
+        files[0].1
+    );
+}

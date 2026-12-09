@@ -6779,6 +6779,7 @@ dependencies = [
  "futures",
  "hex",
  "mainline",
+ "num-bigint",
  "percent-encoding",
  "proptest",
  "rand 0.9.5",
