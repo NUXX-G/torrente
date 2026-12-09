@@ -412,17 +412,22 @@ impl Clearnet {
         else {
             return Ok(None);
         };
+        // Errors name the proxy without its user name and password.
+        let shown = match p.rsplit_once('@') {
+            Some((_, host)) => format!("<credentials>@{host}"),
+            None => p.to_owned(),
+        };
         let with_scheme = if p.contains("://") {
             p.to_owned()
         } else {
             format!("socks5://{p}")
         };
-        let u = url::Url::parse(&with_scheme).map_err(|e| format!("proxy {p}: {e}"))?;
+        let u = url::Url::parse(&with_scheme).map_err(|e| format!("proxy {shown}: {e}"))?;
         if !matches!(u.scheme(), "socks5" | "socks5h") {
-            return Err(format!("proxy {p}: only SOCKS5 proxies are supported"));
+            return Err(format!("proxy {shown}: only SOCKS5 proxies are supported"));
         }
-        let host = u.host_str().ok_or(format!("proxy {p}: no host"))?;
-        let port = u.port().ok_or(format!("proxy {p}: no port"))?;
+        let host = u.host_str().ok_or(format!("proxy {shown}: no host"))?;
+        let port = u.port().ok_or(format!("proxy {shown}: no port"))?;
         let auth = (!u.username().is_empty()).then(|| {
             let dec = |s: &str| {
                 percent_encoding::percent_decode_str(s)
