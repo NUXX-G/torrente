@@ -4,11 +4,16 @@ PackageVersion: "@VERSION@"
 InstallerType: zip
 NestedInstallerType: portable
 NestedInstallerFiles:
-  - RelativeFilePath: torrente-@VERSION@-x86_64-windows\torrente.exe
+  - RelativeFilePath: torrente-@VERSION@-x86_64-windows-winget\torrente.exe
     PortableCommandAlias: torrente
+# The I2P router, from its official installer (no autostart, no service). Torrente starts
+# it with its own configuration only while Torrente runs.
+Dependencies:
+  PackageDependencies:
+    - PackageIdentifier: PurpleI2P.i2pd
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/NUXX-G/torrente/releases/download/v@VERSION@/torrente-@VERSION@-x86_64-windows.zip
-    InstallerSha256: "@SHA_WINDOWS_X86_64_UPPER@"
+    InstallerUrl: https://github.com/NUXX-G/torrente/releases/download/v@VERSION@/torrente-@VERSION@-x86_64-windows-winget.zip
+    InstallerSha256: "@SHA_WINDOWS_WINGET_UPPER@"
 ManifestType: installer
 ManifestVersion: 1.6.0

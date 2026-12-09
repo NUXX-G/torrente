@@ -220,6 +220,13 @@ pub fn find_binary(cfg: &RouterConfig) -> Result<PathBuf> {
         candidates.push(dir.join("../lib/torrente").join(exe_name()));
     }
     candidates.push(cfg.data_dir.join("bin").join(exe_name()));
+    // The official Windows installer (also what `winget install PurpleI2P.i2pd` runs).
+    #[cfg(windows)]
+    for var in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+        if let Some(pf) = std::env::var_os(var) {
+            candidates.push(PathBuf::from(pf).join("I2Pd").join(exe_name()));
+        }
+    }
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
             candidates.push(dir.join(exe_name()));
@@ -243,6 +250,11 @@ pub fn find_certificates(binary: &Path, cfg: &RouterConfig) -> Option<PathBuf> {
     }
     candidates.push(cfg.data_dir.join("certificates"));
     candidates.push(PathBuf::from("/usr/share/i2pd/certificates"));
+    // The official Windows installer puts them in the user's roaming profile.
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        candidates.push(PathBuf::from(appdata).join("i2pd").join("certificates"));
+    }
     candidates.into_iter().find(|p| p.join("reseed").is_dir())
 }
 

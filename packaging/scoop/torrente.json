@@ -1,6 +1,6 @@
 {
     "version": "@VERSION@",
-    "description": "Private BitTorrent client that works only over I2P",
+    "description": "Private BitTorrent client: I2P first, the normal network when you choose",
     "homepage": "https://github.com/NUXX-G/torrente",
     "license": "MIT",
     "notes": [

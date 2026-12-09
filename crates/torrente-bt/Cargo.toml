@@ -1,6 +1,6 @@
 [package]
 name = "torrente-bt"
-description = "BitTorrent engine with an abstract transport, built for I2P"
+description = "BitTorrent engine for I2P and the normal network, one network per torrent"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

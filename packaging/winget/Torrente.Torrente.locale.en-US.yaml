@@ -8,11 +8,14 @@ PackageName: Torrente
 PackageUrl: https://github.com/NUXX-G/torrente
 License: MIT
 LicenseUrl: https://github.com/NUXX-G/torrente/blob/main/LICENSE
-ShortDescription: Private BitTorrent client that works only over I2P
+ShortDescription: Private BitTorrent client for the terminal, I2P first
 Description: |-
-  Terminal BitTorrent client that works exclusively over the I2P anonymous network, so no
-  peer, tracker or third party learns your real IP address. Includes a kill switch,
-  quarantine with antimalware checks and the i2pd router.
+  Terminal BitTorrent client built for privacy. Every torrent starts on the I2P anonymous
+  network, where peers and trackers never see your IP address. When a torrent finds nobody
+  there, Torrente offers to move that torrent to the normal network, over the route you
+  choose (direct, a SOCKS5 proxy or Tor) and with encrypted connections. It never does so
+  without asking. Includes a kill switch for each network, quarantine with antimalware
+  checks, and nothing that keeps running once it is closed. Uses the i2pd router.
 Moniker: torrente
 Tags:
   - bittorrent

@@ -1,6 +1,6 @@
 [package]
 name = "torrente"
-description = "Private BitTorrent client that runs exclusively over I2P"
+description = "Private BitTorrent client: I2P first, the normal network when you choose"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

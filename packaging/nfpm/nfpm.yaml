@@ -8,10 +8,12 @@ section: net
 priority: optional
 maintainer: "Torrente contributors <174478715+NUXX-G@users.noreply.github.com>"
 description: |
-  Private BitTorrent client that works only over I2P.
-  All BitTorrent traffic goes through the I2P anonymous network (SAM bridge): no peer,
-  tracker or third party learns your IP address. Includes a kill switch, quarantine with
-  antimalware checks and the i2pd router.
+  Private BitTorrent client for the terminal: I2P first, the normal network when you choose.
+  Every torrent starts on the I2P anonymous network, where peers and trackers never see your
+  IP address. A torrent that finds nobody there can be moved, when you agree, to the normal
+  network over the route you choose (direct, a SOCKS5 proxy or Tor), with encrypted
+  connections. Kill switch for each network, quarantine with antimalware checks, the i2pd
+  router included, and nothing that keeps running once it is closed.
 vendor: Torrente
 homepage: https://github.com/NUXX-G/torrente
 license: MIT

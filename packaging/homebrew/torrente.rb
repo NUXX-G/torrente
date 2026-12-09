@@ -1,7 +1,7 @@
 # Homebrew formula for the tap NUXX-G/homebrew-torrente (generated for each release by
 # scripts/package-manifests.js; @...@ fields are filled from the signed SHA256SUMS).
 class Torrente < Formula
-  desc "Private BitTorrent client that works only over I2P"
+  desc "Private BitTorrent client: I2P first, the normal network when you choose"
   homepage "https://github.com/NUXX-G/torrente"
   license "MIT"
 

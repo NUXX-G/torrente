@@ -2,7 +2,7 @@
 pkgname=torrente-bin
 pkgver=@VERSION@
 pkgrel=1
-pkgdesc="Private BitTorrent client that works only over I2P"
+pkgdesc="Private BitTorrent client: I2P first, the normal network when you choose"
 arch=('x86_64' 'aarch64')
 url="https://github.com/NUXX-G/torrente"
 license=('MIT')

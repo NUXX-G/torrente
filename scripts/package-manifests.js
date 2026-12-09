@@ -26,8 +26,10 @@ const vars = {
   SHA_LINUX_X86_64: need('x86_64-linux', 'tar.gz'),
   SHA_LINUX_AARCH64: need('aarch64-linux', 'tar.gz'),
   SHA_WINDOWS_X86_64: need('x86_64-windows', 'zip'),
+  SHA_WINDOWS_WINGET: need('x86_64-windows-winget', 'zip'),
 };
 vars.SHA_WINDOWS_X86_64_UPPER = vars.SHA_WINDOWS_X86_64.toUpperCase();
+vars.SHA_WINDOWS_WINGET_UPPER = vars.SHA_WINDOWS_WINGET.toUpperCase();
 const root = path.join(__dirname, '..');
 const fill = (src, dst) => {
   let text = fs.readFileSync(path.join(root, 'packaging', src), 'utf8');
@@ -51,7 +53,7 @@ fill('aur/PKGBUILD', 'aur/PKGBUILD');
 const url = 'https://github.com/NUXX-G/torrente';
 fs.writeFileSync(path.join(out, 'aur/.SRCINFO'), [
   'pkgbase = torrente-bin',
-  '\tpkgdesc = Private BitTorrent client that works only over I2P',
+  '\tpkgdesc = Private BitTorrent client: I2P first, the normal network when you choose',
   `\tpkgver = ${version}`,
   '\tpkgrel = 1',
   `\turl = ${url}`,

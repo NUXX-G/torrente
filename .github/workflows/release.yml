@@ -203,6 +203,12 @@ jobs:
           pack aarch64-linux art/bin-aarch64-unknown-linux-musl art/i2pd-linux-aarch64 ""   tar
           pack macos-universal art/mac                          art/i2pd-macos-universal "" tar
           pack x86_64-windows art/bin-x86_64-pc-windows-msvc    art/i2pd-windows-x86_64 .exe zip
+          # For winget: the same without i2pd.exe, which winget installs on its own as a
+          # dependency (PurpleI2P.i2pd, the official installer). Antivirus scanners flag any
+          # archive that carries a network router.
+          d="stage/torrente-$V-x86_64-windows-winget"; mkdir -p "$d"
+          cp art/bin-x86_64-pc-windows-msvc/torrente.exe LICENSE README.md README.es.md THIRD-PARTY.md "$d/"
+          (cd stage && zip -qr "../dist/torrente-$V-x86_64-windows-winget.zip" "torrente-$V-x86_64-windows-winget")
           cp art/pkg-amd64/* art/pkg-arm64/* dist/
           (cd dist && shasum -a 256 * > SHA256SUMS && cat SHA256SUMS)
           # Homebrew, Scoop, winget and AUR manifests for this release (see docs/RELEASING.md).
