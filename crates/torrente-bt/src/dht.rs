@@ -231,14 +231,17 @@ impl Dht {
     /// Adds a node learned out of band (a peer's `i2p_dht` message); its ID is learned when it
     /// answers a ping.
     pub fn add_node(&self, peer: &PeerAddr, port: u16) {
-        if port == 0 || peer.hash() == self.inner.net.local_hash() {
+        if port == 0
+            || peer.network() != crate::transport::Network::I2p
+            || peer.hash() == self.inner.net.local_hash()
+        {
             return;
         }
         let addr = NodeAddr {
             hash: peer.hash(),
             dest: match peer {
                 PeerAddr::Dest(d) => Some(d.clone()),
-                PeerAddr::Hash(_) => None,
+                PeerAddr::Hash(_) | PeerAddr::Ip(_) => None,
             },
             port,
         };

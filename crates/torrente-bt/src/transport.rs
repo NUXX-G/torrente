@@ -1,11 +1,15 @@
 //! Abstract transport. The engine never touches sockets directly: it only talks to a
-//! [`Transport`], implemented over SAM streams for I2P ([`SamTransport`]) and in memory for
-//! tests ([`memory::MemoryNetwork`]).
+//! [`Transport`], implemented over SAM streams for I2P ([`SamTransport`]), over TCP for the
+//! normal network ([`crate::clear::ClearTransport`]) and in memory for tests
+//! ([`memory::MemoryNetwork`]).
 
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::io;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+
+use sha2::{Digest, Sha256};
 
 use async_trait::async_trait;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -18,37 +22,103 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
 
 pub type BoxStream = Box<dyn Stream>;
 
-/// Address of an I2P peer: a full destination or just its SHA-256 hash (compact form).
+/// The network a torrent uses. I2P comes first; the normal network is used only for the
+/// torrents the user moves to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Network {
+    #[default]
+    I2p,
+    Clear,
+}
+
+impl Network {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Network::I2p => "i2p",
+            Network::Clear => "clear",
+        }
+    }
+}
+
+/// Address of a peer: an I2P destination (full, or just its SHA-256 hash in compact form),
+/// or an IP address and port on the normal network.
 #[derive(Clone)]
 pub enum PeerAddr {
     Dest(Arc<Destination>),
     Hash([u8; 32]),
+    Ip(SocketAddr),
+}
+
+/// Identity of an IP peer: a hash of its canonical address and port, so IP peers and I2P
+/// peers share the same 32-byte keys everywhere in the engine.
+fn ip_key(a: &SocketAddr) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"torrente/ip-peer");
+    match canonical_ip(a.ip()) {
+        IpAddr::V4(ip) => h.update(ip.octets()),
+        IpAddr::V6(ip) => h.update(ip.octets()),
+    }
+    h.update(a.port().to_be_bytes());
+    h.finalize().into()
+}
+
+/// IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) are the same peer as `a.b.c.d`.
+pub fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        v4 => v4,
+    }
 }
 
 impl PeerAddr {
-    /// The destination hash, used as the peer's identity everywhere.
+    /// The peer's identity everywhere: the destination hash, or a hash of the IP address.
     pub fn hash(&self) -> [u8; 32] {
         match self {
             PeerAddr::Dest(d) => Destination::hash(d),
             PeerAddr::Hash(h) => *h,
+            PeerAddr::Ip(a) => ip_key(a),
+        }
+    }
+
+    pub fn network(&self) -> Network {
+        match self {
+            PeerAddr::Ip(_) => Network::Clear,
+            _ => Network::I2p,
+        }
+    }
+
+    /// The canonical socket address of an IP peer.
+    pub fn ip(&self) -> Option<SocketAddr> {
+        match self {
+            PeerAddr::Ip(a) => Some(SocketAddr::new(canonical_ip(a.ip()), a.port())),
+            _ => None,
         }
     }
 
     /// What to pass to `STREAM CONNECT`: full base64 when known, otherwise `.b32.i2p`.
+    /// For an IP peer, `ip:port`.
     pub fn dial_string(&self) -> String {
         match self {
             PeerAddr::Dest(d) => d.to_b64(),
             PeerAddr::Hash(h) => b32_address(h),
+            PeerAddr::Ip(a) => a.to_string(),
         }
     }
 
+    /// The `.b32.i2p` address of an I2P peer (IP peers: `ip:port`).
     pub fn b32(&self) -> String {
-        b32_address(&self.hash())
+        match self {
+            PeerAddr::Ip(a) => a.to_string(),
+            _ => b32_address(&self.hash()),
+        }
     }
 
-    /// Short form for the interface (first 8 chars of the b32 address).
+    /// Short form for the interface (first 8 chars of the b32 address, or the IP).
     pub fn short(&self) -> String {
-        self.b32()[..8].to_owned()
+        match self {
+            PeerAddr::Ip(a) => canonical_ip(a.ip()).to_string(),
+            _ => self.b32()[..8].to_owned(),
+        }
     }
 
     /// Prefer the full destination when merging information about the same peer.
@@ -78,7 +148,7 @@ impl fmt::Debug for PeerAddr {
     }
 }
 
-/// The network the engine runs on.
+/// A network the engine runs on.
 #[async_trait]
 pub trait Transport: Send + Sync + 'static {
     /// Opens a stream to a peer.
@@ -89,14 +159,32 @@ pub trait Transport: Send + Sync + 'static {
     async fn accept(&self) -> io::Result<(BoxStream, PeerAddr)>;
     /// Our own address.
     fn local(&self) -> PeerAddr;
-    /// Value for the tracker `ip=` parameter: base64 destination + ".i2p".
+    /// Value for the tracker `ip=` parameter: base64 destination + ".i2p" (empty on the
+    /// normal network, where trackers see the connection's address).
     fn announce_ip(&self) -> String;
     /// `true` while traffic may flow. When it turns `false` the kill switch stops
     /// everything until it is `true` again.
     fn online(&self) -> watch::Receiver<bool>;
+    /// Which network this transport reaches.
+    fn network(&self) -> Network {
+        Network::I2p
+    }
+    /// TCP port where peers can reach us (normal network only; `None` when nothing
+    /// listens, e.g. behind a proxy).
+    fn listen_port(&self) -> Option<u16> {
+        None
+    }
+    /// Closes it for good: listening sockets and background tasks stop now, even while
+    /// other parts still hold a reference. Later calls fail.
+    fn close(&self) {}
+    /// Opens a TCP stream to `host:port` on the normal network (trackers). I2P transports
+    /// refuse.
+    async fn connect_tcp(&self, _host: &str, _port: u16) -> io::Result<BoxStream> {
+        Err(refused("this transport only reaches I2P"))
+    }
 }
 
-fn refused(what: &str) -> io::Error {
+pub(crate) fn refused(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, what.to_owned())
 }
 

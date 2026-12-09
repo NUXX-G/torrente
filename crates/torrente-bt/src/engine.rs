@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use tokio::sync::{broadcast, oneshot, watch};
 
+use crate::clear_dht::PeerSearch;
 use crate::dht::Dht;
 use crate::magnet::{random_peer_id, Magnet};
 use crate::metainfo::{InfoHash, Metainfo};
@@ -18,9 +19,9 @@ use crate::torrent::{
     self, unix_now, FilePriority, Init, PeerSource, ResumeData, TorrentCmd, TorrentDetail,
     TorrentHandle, TorrentSnapshot, TorrentState,
 };
-use crate::tracker::i2p_trackers;
-use crate::transport::{PeerAddr, Transport};
-use crate::udp_tracker::UdpTracker;
+
+use crate::transport::{Network, PeerAddr, Transport};
+use crate::udp_tracker::{UdpAnnounce, UdpTracker};
 use crate::wire;
 
 const MAX_PENDING_HANDSHAKES: usize = 64;
@@ -53,9 +54,15 @@ pub struct EngineSettings {
     pub ratio_limit: Option<f64>,
     pub seed_time_limit: Option<Duration>,
     pub limit_action: LimitAction,
-    /// Trackers added to magnets that have none.
+    /// I2P trackers added to magnets that have none.
     pub default_trackers: Vec<String>,
     pub add_default_trackers: bool,
+    /// Normal-network trackers added to torrents moved there that have none.
+    pub clear_default_trackers: Vec<String>,
+    /// Peer exchange on the normal network (ut_pex).
+    pub clear_pex: bool,
+    /// Peer connection timeout on the normal network (I2P tunnels need much longer).
+    pub clear_connect_timeout: Duration,
 }
 
 impl Default for EngineSettings {
@@ -75,6 +82,9 @@ impl Default for EngineSettings {
             limit_action: LimitAction::Pause,
             default_trackers: Vec::new(),
             add_default_trackers: true,
+            clear_default_trackers: Vec::new(),
+            clear_pex: true,
+            clear_connect_timeout: Duration::from_secs(15),
         }
     }
 }
@@ -146,6 +156,8 @@ pub struct AddOptions {
     /// Pause as soon as the file list is known and wait for `choose_files` (torrents with a
     /// single file start at once).
     pub choose_files: bool,
+    /// Network to start on (a resumed torrent keeps the one it had).
+    pub network: Network,
 }
 
 impl AddOptions {
@@ -158,12 +170,18 @@ impl AddOptions {
             resume: None,
             extra_peers: Vec::new(),
             choose_files: false,
+            network: Network::I2p,
         }
     }
 }
 
 pub(crate) struct EngineShared {
+    /// Peer IDs: one per network, both random on every start, so nothing links the two
+    /// networks (or two sessions) together.
     pub peer_id: [u8; 20],
+    pub clear_peer_id: [u8; 20],
+    /// Random per-session tracker `key` for the normal network.
+    pub clear_key: u32,
     pub online: watch::Receiver<bool>,
     online_tx: watch::Sender<bool>,
     transport: RwLock<Arc<dyn Transport>>,
@@ -171,6 +189,13 @@ pub(crate) struct EngineShared {
     transport_gen: watch::Sender<u64>,
     udp: RwLock<Option<Arc<UdpTracker>>>,
     dht: RwLock<Option<Dht>>,
+    /// The normal network: absent until some torrent needs it.
+    pub clear_online: watch::Receiver<bool>,
+    clear_online_tx: watch::Sender<bool>,
+    clear: RwLock<Option<Arc<dyn Transport>>>,
+    clear_gen: watch::Sender<u64>,
+    clear_udp: RwLock<Option<Arc<dyn UdpAnnounce>>>,
+    clear_dht: RwLock<Option<Arc<dyn PeerSearch>>>,
     settings: RwLock<EngineSettings>,
     pub limit_down: Arc<RateLimiter>,
     pub limit_up: Arc<RateLimiter>,
@@ -182,14 +207,42 @@ impl EngineShared {
     pub fn transport(&self) -> Arc<dyn Transport> {
         self.transport.read().expect("transport lock").clone()
     }
+    /// The transport of `net` (`None`: the normal network is not set up).
+    pub fn transport_for(&self, net: Network) -> Option<Arc<dyn Transport>> {
+        match net {
+            Network::I2p => Some(self.transport()),
+            Network::Clear => self.clear.read().expect("clear lock").clone(),
+        }
+    }
+    pub fn online_for(&self, net: Network) -> watch::Receiver<bool> {
+        match net {
+            Network::I2p => self.online.clone(),
+            Network::Clear => self.clear_online.clone(),
+        }
+    }
+    pub fn peer_id_for(&self, net: Network) -> [u8; 20] {
+        match net {
+            Network::I2p => self.peer_id,
+            Network::Clear => self.clear_peer_id,
+        }
+    }
     pub fn settings(&self) -> EngineSettings {
         self.settings.read().expect("settings lock").clone()
     }
     pub fn udp_tracker(&self) -> Option<Arc<UdpTracker>> {
         self.udp.read().expect("udp lock").clone()
     }
+    pub fn udp_for(&self, net: Network) -> Option<Arc<dyn UdpAnnounce>> {
+        match net {
+            Network::I2p => self.udp_tracker().map(|u| u as Arc<dyn UdpAnnounce>),
+            Network::Clear => self.clear_udp.read().expect("udp lock").clone(),
+        }
+    }
     pub fn dht(&self) -> Option<Dht> {
         self.dht.read().expect("dht lock").clone()
+    }
+    pub fn clear_dht(&self) -> Option<Arc<dyn PeerSearch>> {
+        self.clear_dht.read().expect("dht lock").clone()
     }
 }
 
@@ -205,16 +258,25 @@ impl Engine {
     /// Creates the engine on top of a transport and starts its background tasks.
     pub fn new(transport: Arc<dyn Transport>, settings: EngineSettings) -> Engine {
         let (online_tx, online) = watch::channel(*transport.online().borrow());
+        let (clear_online_tx, clear_online) = watch::channel(false);
         let (events, _) = broadcast::channel(1024);
         let shared = Arc::new(EngineShared {
             // A new random peer ID on every start: nothing links sessions together.
             peer_id: random_peer_id(),
+            clear_peer_id: random_peer_id(),
+            clear_key: rand::random(),
             online,
             online_tx,
             transport: RwLock::new(transport.clone()),
             transport_gen: watch::channel(0).0,
             udp: RwLock::new(None),
             dht: RwLock::new(None),
+            clear_online,
+            clear_online_tx,
+            clear: RwLock::new(None),
+            clear_gen: watch::channel(0).0,
+            clear_udp: RwLock::new(None),
+            clear_dht: RwLock::new(None),
             settings: RwLock::new(settings),
             limit_down: Arc::new(RateLimiter::new(0)),
             limit_up: Arc::new(RateLimiter::new(0)),
@@ -227,9 +289,87 @@ impl Engine {
             order: Arc::default(),
         };
         engine.watch_transport(transport);
-        engine.spawn_accept_loop();
+        engine.spawn_accept_loop(Network::I2p);
+        engine.spawn_accept_loop(Network::Clear);
         engine.spawn_queue_manager();
         engine
+    }
+
+    /// Plugs in (or removes) the normal-network transport. Without one, torrents on the
+    /// normal network stay held by its kill switch.
+    pub fn set_clear_transport(&self, transport: Option<Arc<dyn Transport>>) {
+        let old = std::mem::replace(
+            &mut *self.shared.clear.write().expect("clear lock"),
+            transport.clone(),
+        );
+        if let Some(old) = old {
+            // Closed now, even if a connection task still holds it: its port and its
+            // background tasks must not outlive the decision to stop.
+            if !transport.as_ref().is_some_and(|t| Arc::ptr_eq(t, &old)) {
+                old.close();
+            }
+        }
+        self.shared.clear_gen.send_modify(|g| *g += 1);
+        match transport {
+            Some(t) => {
+                let shared = self.shared.clone();
+                let mut rx = t.online();
+                let mut gen = self.shared.clear_gen.subscribe();
+                gen.borrow_and_update();
+                // Only a weak reference: this watcher must not keep the transport alive.
+                let weak = Arc::downgrade(&t);
+                drop(t);
+                tokio::spawn(async move {
+                    loop {
+                        let current = match (weak.upgrade(), shared.transport_for(Network::Clear)) {
+                            (Some(a), Some(b)) => Arc::ptr_eq(&a, &b),
+                            _ => false,
+                        };
+                        if !current {
+                            break;
+                        }
+                        let up = *rx.borrow_and_update();
+                        shared
+                            .clear_online_tx
+                            .send_if_modified(|v| std::mem::replace(v, up) != up);
+                        tokio::select! {
+                            r = rx.changed() => if r.is_err() { break },
+                            r = gen.changed() => if r.is_err() { break },
+                        }
+                    }
+                });
+            }
+            None => {
+                self.shared
+                    .clear_online_tx
+                    .send_if_modified(|v| std::mem::replace(v, false));
+                self.set_clear_udp_tracker(None);
+                self.set_clear_dht(None);
+            }
+        }
+    }
+
+    pub fn clear_transport(&self) -> Option<Arc<dyn Transport>> {
+        self.shared.transport_for(Network::Clear)
+    }
+
+    pub fn set_clear_udp_tracker(&self, udp: Option<Arc<dyn UdpAnnounce>>) {
+        *self.shared.clear_udp.write().expect("udp lock") = udp;
+    }
+
+    pub fn set_clear_dht(&self, dht: Option<Arc<dyn PeerSearch>>) {
+        *self.shared.clear_dht.write().expect("dht lock") = dht;
+    }
+
+    /// `true` while the normal-network route works.
+    pub fn clear_online(&self) -> watch::Receiver<bool> {
+        self.shared.clear_online.clone()
+    }
+
+    /// Moves a torrent to another network: every connection is closed, the old trackers are
+    /// told it stopped, and it starts over on `net` with that network's trackers and peers.
+    pub async fn set_network(&self, id: InfoHash, net: Network) -> Result<(), EngineError> {
+        self.send(id, TorrentCmd::SetNetwork(net)).await
     }
 
     /// Replaces the transport (after the I2P session is re-created). Until this is called
@@ -314,25 +454,42 @@ impl Engine {
         self.shared.transport().local().b32()
     }
 
-    fn spawn_accept_loop(&self) {
+    fn spawn_accept_loop(&self, net: Network) {
         let shared = self.shared.clone();
         let torrents = self.torrents.clone();
         // Bounded number of handshakes in progress: a flood of incoming streams cannot
         // create unbounded tasks.
         let pending = Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_HANDSHAKES));
         let per_peer: Arc<std::sync::Mutex<HashMap<[u8; 32], u8>>> = Arc::default();
-        let mut gen = self.shared.transport_gen.subscribe();
+        let mut gen = match net {
+            Network::I2p => self.shared.transport_gen.subscribe(),
+            Network::Clear => self.shared.clear_gen.subscribe(),
+        };
         tokio::spawn(async move {
             loop {
-                let transport = shared.transport();
                 gen.borrow_and_update();
+                let Some(transport) = shared.transport_for(net) else {
+                    if gen.changed().await.is_err() {
+                        break;
+                    }
+                    continue;
+                };
                 let res = tokio::select! {
                     r = transport.accept() => r,
                     _ = gen.changed() => continue,
                 };
+                drop(transport);
                 match res {
                     Ok((mut stream, addr)) => {
-                        let key = addr.hash();
+                        if addr.network() != net {
+                            continue;
+                        }
+                        // One slot per address: on the normal network the source port of
+                        // each connection differs, so count by IP there.
+                        let key = match addr.ip() {
+                            Some(a) => PeerAddr::Ip(std::net::SocketAddr::new(a.ip(), 0)).hash(),
+                            None => addr.hash(),
+                        };
                         {
                             let mut pp = per_peer.lock().expect("per-peer");
                             let n = pp.entry(key).or_insert(0);
@@ -379,7 +536,11 @@ impl Engine {
                     }
                     Err(_) => {
                         // Session down: wait for a new transport (or retry after a while).
-                        let _ = tokio::time::timeout(Duration::from_secs(2), gen.changed()).await;
+                        if let Ok(Err(_)) =
+                            tokio::time::timeout(Duration::from_secs(2), gen.changed()).await
+                        {
+                            break;
+                        }
                     }
                 }
             }
@@ -451,46 +612,43 @@ impl Engine {
 
     /// Adds a torrent or magnet.
     pub fn add(&self, source: Source, opts: AddOptions) -> Result<InfoHash, EngineError> {
-        let s = self.settings();
+        // Every tracker is kept (both networks); the torrent uses only those of its network.
         let (id, name, meta, mut trackers, magnet_uri, peers) = match source {
             Source::Metainfo(m) => (
                 m.info_hash,
                 m.name.clone(),
                 Some(m.clone()),
-                i2p_trackers(m.all_trackers()),
+                m.all_trackers().map(str::to_owned).collect::<Vec<_>>(),
                 None,
                 Vec::new(),
             ),
             Source::Magnet(mg) => {
-                let trackers = i2p_trackers(mg.trackers.iter().map(String::as_str));
                 let peers: Vec<PeerAddr> = mg
                     .peers
                     .iter()
-                    .filter_map(|p| torrente_sam::Destination::from_b64(p).ok())
-                    .map(|d| PeerAddr::Dest(Arc::new(d)))
+                    .filter_map(|p| match torrente_sam::Destination::from_b64(p) {
+                        Ok(d) => Some(PeerAddr::Dest(Arc::new(d))),
+                        Err(_) => p.parse::<std::net::SocketAddr>().ok().map(PeerAddr::Ip),
+                    })
                     .collect();
                 (
                     mg.info_hash,
                     mg.name.clone().unwrap_or_else(|| mg.info_hash.to_hex()),
                     None,
-                    trackers,
+                    mg.trackers.clone(),
                     Some(mg.to_uri()),
                     peers,
                 )
             }
         };
-        let private = meta.as_ref().is_some_and(|m| m.private);
         if let Some(r) = &opts.resume {
-            for t in i2p_trackers(r.trackers.iter().map(String::as_str)) {
-                if !trackers.contains(&t) {
-                    trackers.push(t);
+            for t in &r.trackers {
+                if !trackers.contains(t) {
+                    trackers.push(t.clone());
                 }
             }
         }
-        // Magnets (and torrents) without any I2P tracker get the default list, unless private.
-        if trackers.is_empty() && s.add_default_trackers && !private {
-            trackers = i2p_trackers(s.default_trackers.iter().map(String::as_str));
-        }
+        trackers.truncate(256);
         let mut torrents = self.torrents.write().expect("torrents lock");
         if torrents.contains_key(&id) {
             return Err(EngineError::Duplicate);
@@ -538,6 +696,7 @@ impl Engine {
             up_limit: r.map(|r| r.up_limit).unwrap_or(0),
             magnet: magnet_uri.or_else(|| r.and_then(|r| r.magnet.clone())),
             choose_files: opts.choose_files || r.is_some_and(|r| r.awaiting_files),
+            network: r.map(|r| r.network).unwrap_or(opts.network),
         };
         let handle = torrent::spawn(self.shared.clone(), init);
         torrents.insert(id, handle);

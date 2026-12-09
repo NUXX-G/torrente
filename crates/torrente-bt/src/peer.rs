@@ -20,7 +20,7 @@ use crate::metainfo::InfoHash;
 use crate::pieces::{Bitfield, BlockReq};
 use crate::ratelimit::{Meter, RateLimiter};
 use crate::storage::Storage;
-use crate::transport::{BoxStream, PeerAddr};
+use crate::transport::{BoxStream, Network, PeerAddr};
 use crate::wire::{self, Handshake, Message, BLOCK_SIZE};
 
 /// Handshake timeout. I2P stream setup plus a round trip can take tens of seconds.
@@ -75,8 +75,8 @@ pub enum PeerCmd {
     },
     RequestMetadata(u32),
     Pex {
-        added: Vec<[u8; 32]>,
-        dropped: Vec<[u8; 32]>,
+        added: Vec<PeerAddr>,
+        dropped: Vec<PeerAddr>,
     },
     Close,
 }
@@ -126,6 +126,8 @@ pub struct PeerCtx {
     pub bitfield: Option<Bitfield>,
     pub pex: bool,
     pub dht_port: Option<u16>,
+    /// The torrent's network: decides which extensions are offered and understood.
+    pub net: Network,
 }
 
 /// Performs the outgoing side of the handshake.
@@ -277,6 +279,7 @@ pub async fn run(
             ctx.metadata.as_ref().map(|m| m.len()),
             ctx.pex,
             ctx.dht_port.is_some(),
+            ctx.net,
         );
         send(
             &out_tx,
@@ -368,8 +371,18 @@ pub async fn run(
                         }
                     }
                     PeerCmd::Pex { added, dropped } => {
-                        if let Some(id) = st.remote_ext.as_ref().and_then(|e| e.i2p_pex) {
-                            send(&out_tx, Message::Extended { id, payload: Bytes::from(ext::encode_pex(&added, &dropped)) });
+                        let payload = match ctx.net {
+                            Network::I2p => st.remote_ext.as_ref().and_then(|e| e.i2p_pex).map(|id| {
+                                let h = |v: &[PeerAddr]| v.iter().filter(|p| p.network() == Network::I2p).map(PeerAddr::hash).collect::<Vec<_>>();
+                                (id, ext::encode_pex(&h(&added), &h(&dropped)))
+                            }),
+                            Network::Clear => st.remote_ext.as_ref().and_then(|e| e.ut_pex).map(|id| {
+                                let ips = |v: &[PeerAddr]| v.iter().filter_map(PeerAddr::ip).collect::<Vec<_>>();
+                                (id, ext::encode_ut_pex(&ips(&added), &ips(&dropped)))
+                            }),
+                        };
+                        if let Some((id, payload)) = payload {
+                            send(&out_tx, Message::Extended { id, payload: Bytes::from(payload) });
                         }
                     }
                 }
@@ -640,13 +653,15 @@ async fn handle_message(
                 }
             }
             ext::I2P_PEX if ctx.pex => {
-                if let Some((added, _dropped)) = ext::decode_pex(&payload) {
-                    if !added.is_empty() {
-                        let _ = ev.send(PeerEvent::Pex(key, added)).await;
-                    }
+                let added = match ctx.net {
+                    Network::I2p => ext::decode_pex(&payload).map(|(a, _)| a),
+                    Network::Clear => ext::decode_ut_pex(&payload).map(|(a, _)| a),
+                };
+                if let Some(added) = added.filter(|a| !a.is_empty()) {
+                    let _ = ev.send(PeerEvent::Pex(key, added)).await;
                 }
             }
-            ext::I2P_DHT => {
+            ext::I2P_DHT if ctx.net == Network::I2p => {
                 if let Some((port, _)) = ext::decode_dht_ports(&payload) {
                     let _ = ev.send(PeerEvent::DhtPort(key, port)).await;
                 }

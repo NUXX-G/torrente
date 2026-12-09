@@ -24,6 +24,10 @@ data-encoding.workspace = true
 url.workspace = true
 percent-encoding.workspace = true
 bytes.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
+mainline = { workspace = true }
 
 [dev-dependencies]
 tempfile.workspace = true

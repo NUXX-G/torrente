@@ -44,7 +44,7 @@ pub fn encode_announce(conn_id: u64, txid: u32, req: &AnnounceRequest, key: u32)
     b.extend_from_slice(&0u32.to_be_bytes()); // IP: default
     b.extend_from_slice(&key.to_be_bytes());
     b.extend_from_slice(&(req.num_want as i32).to_be_bytes());
-    b.extend_from_slice(&6881u16.to_be_bytes()); // ignored on I2P
+    b.extend_from_slice(&req.port.to_be_bytes());
     b
 }
 
@@ -252,6 +252,27 @@ fn error_or_invalid(action: u32, body: &[u8]) -> TrackerError {
     }
 }
 
+/// Something that announces to `udp://` trackers (I2P datagrams or real UDP).
+#[async_trait::async_trait]
+pub trait UdpAnnounce: Send + Sync + 'static {
+    async fn announce(
+        &self,
+        url: &str,
+        req: &AnnounceRequest,
+    ) -> Result<AnnounceResponse, TrackerError>;
+}
+
+#[async_trait::async_trait]
+impl UdpAnnounce for UdpTracker {
+    async fn announce(
+        &self,
+        url: &str,
+        req: &AnnounceRequest,
+    ) -> Result<AnnounceResponse, TrackerError> {
+        UdpTracker::announce(self, url, req).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,6 +297,8 @@ mod tests {
             left: 5,
             event: Event::Started,
             num_want: 50,
+            port: crate::tracker::I2P_FAKE_PORT,
+            key: 0,
         };
         let b = encode_announce(7, 9, &req, 11);
         assert_eq!(b.len(), 98);

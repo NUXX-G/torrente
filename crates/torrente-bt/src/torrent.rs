@@ -21,8 +21,8 @@ use crate::peer::{self, Limiters, PeerCmd, PeerCtx, PeerEvent, PeerStats};
 use crate::pieces::{Bitfield, BlockReq, BlockResult, PieceManager, Priority};
 use crate::ratelimit::{Meter, RateLimiter};
 use crate::storage::{hash_piece, Storage};
-use crate::tracker::{self, AnnounceRequest, Event};
-use crate::transport::{BoxStream, PeerAddr};
+use crate::tracker::{self, AnnounceRequest, Event, I2P_FAKE_PORT};
+use crate::transport::{BoxStream, Network, PeerAddr};
 use crate::wire::Handshake;
 
 const MAX_KNOWN_PEERS: usize = 2000;
@@ -156,6 +156,8 @@ pub struct TorrentSnapshot {
     pub num_files: usize,
     /// Added with "choose the files first": paused until the user picks them.
     pub awaiting_files: bool,
+    /// The network this torrent uses.
+    pub network: Network,
     /// How long it has been looking for peers without ever knowing one (active time only).
     pub lonely: Option<Duration>,
 }
@@ -232,6 +234,8 @@ pub struct ResumeData {
     pub down_limit: u64,
     pub up_limit: u64,
     pub trackers: Vec<String>,
+    /// Network the torrent was on.
+    pub network: Network,
     /// Still waiting for the user's choice of files.
     pub awaiting_files: bool,
 }
@@ -246,6 +250,8 @@ pub enum TorrentCmd {
     Move(PathBuf, oneshot::Sender<Result<(), String>>),
     Stop(oneshot::Sender<()>, bool),
     SetFilePriority(usize, FilePriority),
+    /// Moves the torrent to another network (closes everything on the old one first).
+    SetNetwork(Network),
     /// The user's choice of files for a torrent awaiting it; starts the download.
     ChooseFiles(Vec<FilePriority>),
     SetSequential(bool),
@@ -270,8 +276,9 @@ enum Internal {
         Result<(PathBuf, Arc<Storage>), String>,
         oneshot::Sender<Result<(), String>>,
     ),
-    Announced(usize, Result<tracker::AnnounceResponse, String>),
-    DhtDone(Vec<PeerAddr>),
+    /// Tracker answer; the first number is the network generation it was sent in.
+    Announced(u64, usize, Result<tracker::AnnounceResponse, String>),
+    DhtDone(u64, Vec<PeerAddr>),
 }
 
 struct PeerEntry {
@@ -289,7 +296,8 @@ struct PeerEntry {
     source: PeerSource,
     outgoing: bool,
     connected_at: Instant,
-    pex_sent: HashSet<[u8; 32]>,
+    /// Peers already sent to this one by PEX.
+    pex_sent: HashMap<[u8; 32], PeerAddr>,
     /// Upload bytes of this connection already added to the torrent meter.
     up_seen: u64,
     conn: u64,
@@ -394,6 +402,7 @@ pub(crate) struct Init {
     pub up_limit: u64,
     pub magnet: Option<String>,
     pub choose_files: bool,
+    pub network: Network,
 }
 
 /// Handle kept by the engine.
@@ -463,7 +472,52 @@ struct Actor {
     awaiting_files: bool,
     /// Active time spent without knowing a single peer; reset by a pause or the kill switch.
     lonely_since: Option<Instant>,
+    /// The network in use, every tracker known (both networks) and whether the network just
+    /// changed (the run loop then watches the other kill switch).
+    network: Network,
+    all_trackers: Vec<String>,
+    network_changed: bool,
+    /// Bumped on every network change: late answers from the old network are ignored.
+    net_gen: u64,
     found_peer: bool,
+}
+
+/// The trackers a torrent announces to on `net`: those of its own that belong to that
+/// network, or the default list of the network when it has none (never for private
+/// torrents, whose trackers are their own business).
+fn tracker_states(
+    all: &[String],
+    net: Network,
+    s: &crate::engine::EngineSettings,
+    private: bool,
+) -> Vec<TrackerState> {
+    let mut urls = tracker::usable_trackers(net, all.iter().map(String::as_str));
+    if urls.is_empty() && !private {
+        urls = match net {
+            Network::I2p if s.add_default_trackers => {
+                tracker::i2p_trackers(s.default_trackers.iter().map(String::as_str))
+            }
+            Network::Clear => {
+                tracker::clear_trackers(s.clear_default_trackers.iter().map(String::as_str))
+            }
+            _ => Vec::new(),
+        };
+    }
+    let now = Instant::now();
+    urls.into_iter()
+        .map(|u| TrackerState {
+            url: u,
+            next: now,
+            interval: Duration::from_secs(1800),
+            announcing: false,
+            started: false,
+            failures: 0,
+            status: "waiting".into(),
+            seeders: None,
+            leechers: None,
+            last_peers: 0,
+        })
+        .collect()
 }
 
 pub(crate) fn spawn(shared: Arc<EngineShared>, init: Init) -> TorrentHandle {
@@ -500,26 +554,13 @@ pub(crate) fn spawn(shared: Arc<EngineShared>, init: Init) -> TorrentHandle {
         up_limit: init.up_limit,
         num_files: 0,
         awaiting_files: init.choose_files,
+        network: init.network,
         lonely: None,
     };
     let (snap_tx, snapshot) = watch::channel(placeholder);
     let now = Instant::now();
-    let trackers = init
-        .trackers
-        .iter()
-        .map(|u| TrackerState {
-            url: u.clone(),
-            next: now,
-            interval: Duration::from_secs(1800),
-            announcing: false,
-            started: false,
-            failures: 0,
-            status: "waiting".into(),
-            seeders: None,
-            leechers: None,
-            last_peers: 0,
-        })
-        .collect();
+    let private = init.meta.as_ref().is_some_and(|m| m.private);
+    let trackers = tracker_states(&init.trackers, init.network, &shared.settings(), private);
     let mut actor = Actor {
         shared,
         id: init.info_hash,
@@ -569,6 +610,10 @@ pub(crate) fn spawn(shared: Arc<EngineShared>, init: Init) -> TorrentHandle {
         awaiting_files: init.choose_files,
         lonely_since: None,
         found_peer: false,
+        network: init.network,
+        all_trackers: init.trackers,
+        network_changed: false,
+        net_gen: 0,
     };
     actor.add_known(init.peers, PeerSource::Magnet);
     match init.meta {
@@ -581,8 +626,17 @@ pub(crate) fn spawn(shared: Arc<EngineShared>, init: Init) -> TorrentHandle {
 }
 
 impl Actor {
+    /// The kill switch of this torrent's network is released.
     fn online(&self) -> bool {
-        *self.shared.online.borrow()
+        *self.shared.online_for(self.network).borrow()
+    }
+
+    fn transport(&self) -> Option<Arc<dyn crate::transport::Transport>> {
+        self.shared.transport_for(self.network)
+    }
+
+    fn our_id(&self) -> [u8; 20] {
+        self.shared.peer_id_for(self.network)
     }
 
     fn active(&self) -> bool {
@@ -593,6 +647,15 @@ impl Actor {
             && self.error.is_none()
             && !self.stopping
             && self.online()
+    }
+
+    /// Peer exchange for this torrent (never for private torrents).
+    fn pex_enabled(&self, s: &crate::engine::EngineSettings) -> bool {
+        !self.private()
+            && match self.network {
+                Network::I2p => s.pex,
+                Network::Clear => s.clear_pex,
+            }
     }
 
     fn private(&self) -> bool {
@@ -738,11 +801,15 @@ impl Actor {
     }
 
     fn add_known(&mut self, peers: Vec<PeerAddr>, source: PeerSource) {
-        let me = self.shared.transport().local().hash();
+        let me = self.transport().map(|t| t.local().hash());
         let now = Instant::now();
         for p in peers {
+            // Peers of the other network are never contacted (and never mixed).
+            if p.network() != self.network {
+                continue;
+            }
             let h = p.hash();
-            if h == me || self.banned.contains(&h) {
+            if Some(h) == me || self.banned.contains(&h) {
                 continue;
             }
             let full = self.known.len() >= MAX_KNOWN_PEERS;
@@ -778,7 +845,7 @@ impl Actor {
     ) {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut online = self.shared.online.clone();
+        let mut online = self.shared.online_for(self.network);
         let mut stop_reply: Option<(oneshot::Sender<()>, bool)> = None;
         loop {
             tokio::select! {
@@ -789,6 +856,10 @@ impl Actor {
                         break;
                     }
                     self.handle_cmd(cmd);
+                    if std::mem::take(&mut self.network_changed) {
+                        online = self.shared.online_for(self.network);
+                        online.borrow_and_update();
+                    }
                 }
                 Some(ev) = peer_rx.recv() => self.handle_peer(ev),
                 Some(i) = internal_rx.recv() => self.handle_internal(i),
@@ -854,6 +925,7 @@ impl Actor {
             TorrentCmd::Recheck => self.start_check(),
             TorrentCmd::Move(dir, reply) => self.start_move(dir, reply),
             TorrentCmd::Stop(..) => {}
+            TorrentCmd::SetNetwork(net) => self.switch_network(net),
             TorrentCmd::ChooseFiles(prio) => {
                 if self
                     .meta
@@ -954,10 +1026,12 @@ impl Actor {
 
     fn incoming(&mut self, mut stream: BoxStream, addr: PeerAddr, hs: Handshake) {
         let key = addr.hash();
-        if !self.can_accept_peer(&key) {
+        // A connection from the other network is dropped without an answer: replying would
+        // tell that peer this torrent is also shared from here.
+        if addr.network() != self.network || !self.can_accept_peer(&key) {
             return;
         }
-        let our = Handshake::new(self.id, self.shared.peer_id);
+        let our = Handshake::new(self.id, self.our_id());
         let tx = self.internal_tx.clone();
         // Reply to the handshake off the actor loop.
         tokio::spawn(async move {
@@ -976,11 +1050,20 @@ impl Actor {
         if !self.active() {
             return;
         }
+        if addr.network() != self.network {
+            return;
+        }
         if let Some(existing) = self.peers.get(&key) {
             // Two connections with the same peer (both dialled at once). Both sides keep the
-            // one opened by the peer with the lower destination hash, so they agree.
-            let me = self.shared.transport().local().hash();
-            let preferred_outgoing = me < key;
+            // one opened by the peer with the lower destination hash (I2P) or peer ID (normal
+            // network, where nobody knows their own public address), so they agree.
+            let preferred_outgoing = match self.network {
+                Network::I2p => self
+                    .transport()
+                    .map(|t| t.local().hash())
+                    .is_some_and(|me| me < key),
+                Network::Clear => self.our_id() < hs.peer_id,
+            };
             let new_ok = outgoing == preferred_outgoing;
             let old_ok = existing.outgoing == preferred_outgoing;
             if !new_ok || old_ok {
@@ -998,7 +1081,7 @@ impl Actor {
             conn,
             info_hash: self.id,
             events: self.peer_tx.clone(),
-            online: self.shared.online.clone(),
+            online: self.shared.online_for(self.network),
             limiters: Limiters {
                 global_down: self.shared.limit_down.clone(),
                 global_up: self.shared.limit_up.clone(),
@@ -1009,8 +1092,13 @@ impl Actor {
             storage: self.storage.clone(),
             metadata: self.metadata_bytes.clone(),
             bitfield: self.pm.as_ref().map(|p| p.have().clone()),
-            pex: s.pex && !self.private(),
-            dht_port: if self.private() { None } else { s.dht_port },
+            pex: self.pex_enabled(&s),
+            dht_port: if self.private() || self.network != Network::I2p {
+                None
+            } else {
+                s.dht_port
+            },
+            net: self.network,
         };
         self.shared.global_peers.fetch_add(1, Ordering::Relaxed);
         tokio::spawn(peer::run(ctx, stream, hs.supports_extensions(), rx));
@@ -1050,7 +1138,7 @@ impl Actor {
                 source,
                 outgoing,
                 connected_at: Instant::now(),
-                pex_sent: HashSet::new(),
+                pex_sent: HashMap::new(),
                 up_seen: 0,
                 conn,
             },
@@ -1119,8 +1207,15 @@ impl Actor {
                     }
                 }
             }
-            Internal::Announced(idx, res) => self.announced(idx, res),
-            Internal::DhtDone(peers) => {
+            Internal::Announced(gen, idx, res) => {
+                if gen == self.net_gen {
+                    self.announced(idx, res);
+                }
+            }
+            Internal::DhtDone(gen, peers) => {
+                if gen != self.net_gen {
+                    return;
+                }
                 self.dht_running = false;
                 // Fewer peers → look again sooner.
                 let wait = if self.peers.len() < 5 {
@@ -1758,24 +1853,32 @@ impl Actor {
             .take(slots)
             .map(|(_, k)| k.addr.clone())
             .collect();
+        let Some(transport) = self.transport() else {
+            return;
+        };
+        // I2P tunnels take a long time to build; on the normal network a peer that does not
+        // answer quickly is not worth waiting for.
+        let timeout = match self.network {
+            Network::I2p => Duration::from_secs(150),
+            Network::Clear => s.clear_connect_timeout,
+        };
         for addr in picked {
             let key = addr.hash();
             self.connecting.insert(key);
             if let Some(k) = self.known.get_mut(&key) {
                 k.next_try = now + Duration::from_secs(120);
             }
-            let transport = self.shared.transport();
+            let transport = transport.clone();
             let tx = self.internal_tx.clone();
             let id = self.id;
-            let our_id = self.shared.peer_id;
+            let our_id = self.our_id();
             tokio::spawn(async move {
                 let res = async {
-                    let mut s =
-                        tokio::time::timeout(Duration::from_secs(150), transport.connect(&addr))
-                            .await
-                            .map_err(|_| {
-                                std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timeout")
-                            })??;
+                    let mut s = tokio::time::timeout(timeout, transport.connect(&addr))
+                        .await
+                        .map_err(|_| {
+                            std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timeout")
+                        })??;
                     let hs = peer::handshake_outgoing(&mut s, id, our_id).await?;
                     Ok::<_, std::io::Error>((s, hs))
                 }
@@ -1817,37 +1920,52 @@ impl Actor {
     }
 
     fn send_pex(&mut self) {
-        if self.private() || !self.shared.settings().pex {
+        if !self.pex_enabled(&self.shared.settings()) {
             return;
         }
-        let current: HashSet<[u8; 32]> = self.peers.keys().copied().collect();
+        // On the normal network only peers we dialled are shared: for those that dialled us we
+        // only know a temporary source port, not where they listen.
+        let net = self.network;
+        let current: HashMap<[u8; 32], PeerAddr> = self
+            .peers
+            .iter()
+            .filter(|(_, p)| net == Network::I2p || p.outgoing)
+            .map(|(k, p)| (*k, p.addr.clone()))
+            .collect();
         for (k, p) in self.peers.iter_mut() {
-            if p.ext.as_ref().and_then(|e| e.i2p_pex).is_none() {
+            let supported = p.ext.as_ref().and_then(|e| match net {
+                Network::I2p => e.i2p_pex,
+                Network::Clear => e.ut_pex,
+            });
+            if supported.is_none() {
                 continue;
             }
-            let added: Vec<[u8; 32]> = current
+            let added: Vec<([u8; 32], PeerAddr)> = current
                 .iter()
-                .filter(|h| *h != k && !p.pex_sent.contains(*h))
+                .filter(|(h, _)| *h != k && !p.pex_sent.contains_key(*h))
                 .take(ext::MAX_PEX_PEERS)
-                .copied()
+                .map(|(h, a)| (*h, a.clone()))
                 .collect();
-            let dropped: Vec<[u8; 32]> = p
+            let dropped: Vec<([u8; 32], PeerAddr)> = p
                 .pex_sent
                 .iter()
-                .filter(|h| !current.contains(*h))
+                .filter(|(h, _)| !current.contains_key(*h))
                 .take(ext::MAX_PEX_PEERS)
-                .copied()
+                .map(|(h, a)| (*h, a.clone()))
                 .collect();
             if added.is_empty() && dropped.is_empty() {
                 continue;
             }
-            for h in &added {
-                p.pex_sent.insert(*h);
+            for (h, a) in &added {
+                p.pex_sent.insert(*h, a.clone());
             }
-            for h in &dropped {
+            for (h, _) in &dropped {
                 p.pex_sent.remove(h);
             }
-            let _ = p.tx.try_send(PeerCmd::Pex { added, dropped });
+            let _ = p.tx.try_send(PeerCmd::Pex {
+                added: added.into_iter().map(|(_, a)| a).collect(),
+                dropped: dropped.into_iter().map(|(_, a)| a).collect(),
+            });
         }
     }
 
@@ -1856,14 +1974,26 @@ impl Actor {
             Some(pm) => (pm.bytes_left(), self.prev_downloaded + self.down.total()),
             None => (1, 0),
         };
+        let (port, key) = match self.network {
+            Network::I2p => (I2P_FAKE_PORT, 0),
+            Network::Clear => (
+                // Nothing listens behind a proxy: any port will do, peers cannot reach us.
+                self.transport()
+                    .and_then(|t| t.listen_port())
+                    .unwrap_or(I2P_FAKE_PORT),
+                self.shared.clear_key,
+            ),
+        };
         AnnounceRequest {
             info_hash: self.id,
-            peer_id: self.shared.peer_id,
+            peer_id: self.our_id(),
             uploaded: self.prev_uploaded + self.up.total(),
             downloaded,
             left,
             event,
             num_want: 50,
+            port,
+            key,
         }
     }
 
@@ -1897,7 +2027,10 @@ impl Actor {
     /// whose host also has a working UDP URL stays on standby; it takes over when UDP fails.
     fn udp_covers(&self, idx: usize) -> bool {
         let t = &self.trackers[idx];
-        if !t.url.starts_with("http") || self.shared.udp_tracker().is_none() {
+        if self.network != Network::I2p
+            || !t.url.starts_with("http")
+            || self.shared.udp_tracker().is_none()
+        {
             return false;
         }
         let host = |u: &str| {
@@ -1917,14 +2050,33 @@ impl Actor {
         if self.dht_running || now < self.next_dht || self.private() {
             return;
         }
-        let Some(dht) = self.shared.dht() else { return };
-        self.dht_running = true;
         let ih = self.id;
         let tx = self.internal_tx.clone();
-        tokio::spawn(async move {
-            let r = dht.get_peers(ih, true).await;
-            let _ = tx.send(Internal::DhtDone(r.peers));
-        });
+        let gen = self.net_gen;
+        match self.network {
+            Network::I2p => {
+                let Some(dht) = self.shared.dht() else { return };
+                self.dht_running = true;
+                tokio::spawn(async move {
+                    let r = dht.get_peers(ih, true).await;
+                    let _ = tx.send(Internal::DhtDone(gen, r.peers));
+                });
+            }
+            Network::Clear => {
+                let Some(dht) = self.shared.clear_dht() else {
+                    return;
+                };
+                if !self.online() {
+                    return;
+                }
+                self.dht_running = true;
+                let port = self.transport().and_then(|t| t.listen_port());
+                tokio::spawn(async move {
+                    let peers = dht.get_peers(ih, port).await;
+                    let _ = tx.send(Internal::DhtDone(gen, peers));
+                });
+            }
+        }
     }
 
     fn announce_all(&mut self, ev: Event) {
@@ -1951,21 +2103,29 @@ impl Actor {
             t.started = false;
         }
         let url = t.url.clone();
-        let transport = self.shared.transport();
-        let udp = self.shared.udp_tracker();
+        let net = self.network;
+        let transport = self.transport();
+        let udp = self.shared.udp_for(net);
         let tx = self.internal_tx.clone();
+        let gen = self.net_gen;
         tokio::spawn(async move {
             let res = if url.starts_with("udp://") {
-                match udp {
-                    Some(u) => u.announce(&url, &req).await.map_err(|e| e.to_string()),
-                    None => Err("UDP trackers need SAM 3.3 datagrams".to_string()),
+                match (udp, net) {
+                    (Some(u), _) => u.announce(&url, &req).await.map_err(|e| e.to_string()),
+                    (None, Network::I2p) => Err("UDP trackers need SAM 3.3 datagrams".to_string()),
+                    (None, Network::Clear) => {
+                        Err("UDP trackers are not used through a proxy or Tor".to_string())
+                    }
                 }
             } else {
-                tracker::http_announce(transport.as_ref(), &url, &req, ANNOUNCE_TIMEOUT)
-                    .await
-                    .map_err(|e| e.to_string())
+                match transport {
+                    Some(t) => tracker::http_announce(t.as_ref(), &url, &req, ANNOUNCE_TIMEOUT)
+                        .await
+                        .map_err(|e| e.to_string()),
+                    None => Err("the normal network is not available".to_string()),
+                }
             };
-            let _ = tx.send(Internal::Announced(idx, res));
+            let _ = tx.send(Internal::Announced(gen, idx, res));
         });
     }
 
@@ -2101,7 +2261,54 @@ impl Actor {
             up_limit: self.limiter_up.rate(),
             num_files: self.meta.as_ref().map(|m| m.files.len()).unwrap_or(0),
             awaiting_files: self.awaiting_files,
+            network: self.network,
             lonely: self.lonely_since.map(|t| t.elapsed()),
+        }
+    }
+
+    /// Leaves the current network completely (connections closed, "stopped" announced,
+    /// every known peer forgotten) and starts over on `net`.
+    fn switch_network(&mut self, net: Network) {
+        if net == self.network {
+            return;
+        }
+        self.close_all_peers();
+        self.announce_all(Event::Stopped);
+        if let Some(pm) = self.pm.as_mut() {
+            pm.reset_requests();
+        }
+        self.known.clear();
+        self.connecting.clear();
+        self.banned.clear();
+        self.network = net;
+        self.net_gen += 1;
+        self.network_changed = true;
+        self.trackers = tracker_states(
+            &self.all_trackers,
+            net,
+            &self.shared.settings(),
+            self.private(),
+        );
+        self.dht_running = false;
+        self.next_dht = Instant::now();
+        self.found_peer = false;
+        self.lonely_since = None;
+        if let Some(f) = self.fetch.as_mut() {
+            *f = MetaFetch::new();
+        }
+        // Magnet peer hints of the new network (e.g. `x.pe=ip:port`).
+        if let Some(m) = self
+            .magnet
+            .as_deref()
+            .and_then(|m| crate::Magnet::parse(m).ok())
+        {
+            let hints: Vec<PeerAddr> = m
+                .peers
+                .iter()
+                .filter_map(|p| p.parse::<std::net::SocketAddr>().ok())
+                .map(PeerAddr::Ip)
+                .collect();
+            self.add_known(hints, PeerSource::Magnet);
         }
     }
 
@@ -2274,7 +2481,9 @@ impl Actor {
             seeding_secs: self.seeding_secs,
             down_limit: self.limiter_down.rate(),
             up_limit: self.limiter_up.rate(),
-            trackers: self.trackers.iter().map(|t| t.url.clone()).collect(),
+            // Every tracker of the torrent (both networks); defaults are added again on load.
+            trackers: self.all_trackers.clone(),
+            network: self.network,
             awaiting_files: self.awaiting_files,
         }
     }

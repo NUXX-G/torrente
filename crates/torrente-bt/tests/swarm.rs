@@ -266,7 +266,10 @@ async fn waits_for_the_choice_of_files() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     let s = leecher.list().into_iter().find(|s| s.id == id).unwrap();
     assert_eq!(s.downloaded, 0, "nothing is downloaded before the choice");
-    assert!(s.lonely.is_none(), "a waiting torrent is not looking for peers");
+    assert!(
+        s.lonely.is_none(),
+        "a waiting torrent is not looking for peers"
+    );
 
     leecher
         .choose_files(id, vec![FilePriority::Skip, FilePriority::Normal])

@@ -59,6 +59,9 @@ impl ResumeData {
         if let Some(c) = self.completed_at {
             d.push(("done", Value::Int(c as i64)));
         }
+        if self.network == crate::transport::Network::Clear {
+            d.push(("net", Value::Int(1)));
+        }
         if self.awaiting_files {
             d.push(("choose", Value::Int(1)));
         }
@@ -136,6 +139,11 @@ impl ResumeData {
                         .collect()
                 })
                 .unwrap_or_default(),
+            // Optional: records written before this field existed are on I2P.
+            network: match v.get("net").and_then(Value::as_int) {
+                Some(1) => crate::transport::Network::Clear,
+                _ => crate::transport::Network::I2p,
+            },
             // Optional: records written before this field existed lack it.
             awaiting_files: v
                 .get("choose")
@@ -174,6 +182,7 @@ mod tests {
             up_limit: 70,
             trackers: vec!["http://a.i2p/a".into()],
             awaiting_files: true,
+            network: crate::transport::Network::Clear,
         };
         let back = ResumeData::from_bytes(&r.to_bytes()).unwrap();
         assert_eq!(format!("{r:?}"), format!("{back:?}"));

@@ -128,6 +128,8 @@ async fn default_trackers_answer() {
             left: 1,
             event: Event::Started,
             num_want: 10,
+            port: torrente_bt::tracker::I2P_FAKE_PORT,
+            key: 0,
         };
         let r = http_announce(t.as_ref(), url, &req, Duration::from_secs(180)).await;
         eprintln!(
@@ -175,6 +177,8 @@ async fn udp_tracker_announce() {
         left: 1,
         event: Event::Started,
         num_want: 10,
+        port: torrente_bt::tracker::I2P_FAKE_PORT,
+        key: 0,
     };
     let r = udp.announce("udp://opentracker.dg2.i2p:6969/", &req).await;
     eprintln!(
