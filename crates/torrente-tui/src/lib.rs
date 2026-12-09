@@ -78,18 +78,30 @@ pub fn new_app(api: Arc<dyn Api>, opts: &TuiOptions) -> App {
 pub async fn run(api: Arc<dyn Api>, opts: TuiOptions) -> io::Result<()> {
     let mut app = new_app(api, &opts);
     let mut terminal = ratatui::init();
+    let _restore = Restore { mouse: opts.mouse };
     let mut out = io::stdout();
     if opts.mouse {
         let _ = execute!(out, EnableMouseCapture);
     }
     let _ = execute!(out, EnableBracketedPaste);
-    let result = event_loop(&mut terminal, &mut app).await;
-    if opts.mouse {
-        let _ = execute!(out, DisableMouseCapture);
+    event_loop(&mut terminal, &mut app).await
+}
+
+/// Puts the terminal back as it was, also when the interface is ended from outside (the
+/// future dropped on a signal).
+struct Restore {
+    mouse: bool,
+}
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        let mut out = io::stdout();
+        if self.mouse {
+            let _ = execute!(out, DisableMouseCapture);
+        }
+        let _ = execute!(out, DisableBracketedPaste);
+        ratatui::restore();
     }
-    let _ = execute!(out, DisableBracketedPaste);
-    ratatui::restore();
-    result
 }
 
 async fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Result<()> {

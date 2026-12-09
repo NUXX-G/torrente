@@ -403,18 +403,41 @@ async fn setup(paths: &Paths, cfg: Config) -> Result<Option<Config>> {
     Ok(Some(new))
 }
 
+/// Waits for anything that ends the process from outside: Ctrl+C, the terminal window or
+/// the session closing, a system shutdown. Torrente then stops properly, so nothing it
+/// started (the router, the normal network's port) stays behind.
 async fn wait_for_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
         let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
+        let mut hup = signal(SignalKind::hangup()).expect("SIGHUP handler");
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
             _ = term.recv() => {}
+            _ = hup.recv() => {}
         }
     }
-    #[cfg(not(unix))]
-    let _ = tokio::signal::ctrl_c().await;
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows;
+        let (Ok(mut close), Ok(mut logoff), Ok(mut shutdown), Ok(mut brk)) = (
+            windows::ctrl_close(),
+            windows::ctrl_logoff(),
+            windows::ctrl_shutdown(),
+            windows::ctrl_break(),
+        ) else {
+            let _ = tokio::signal::ctrl_c().await;
+            return;
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = close.recv() => {}
+            _ = logoff.recv() => {}
+            _ = shutdown.recv() => {}
+            _ = brk.recv() => {}
+        }
+    }
 }
 
 async fn run(cli: Cli) -> Result<()> {
@@ -442,7 +465,11 @@ async fn run(cli: Cli) -> Result<()> {
             }
             let (svc, server) = start_service(&cli, &paths, &cfg).await?;
             let opts = torrente_tui::TuiOptions::from_config(&cfg, true);
-            let res = torrente_tui::run(svc.clone(), opts).await;
+            // Closing the terminal window ends the interface too: stop properly then.
+            let res = tokio::select! {
+                r = torrente_tui::run(svc.clone(), opts) => r,
+                _ = wait_for_signal() => Ok(()),
+            };
             eprintln!("Stopping Torrente…");
             svc.shutdown().await.ok();
             drop(server);

@@ -19,6 +19,8 @@ use tokio::process::{Child, Command};
 use tokio::sync::{watch, Mutex};
 use torrente_sam::SamConfig;
 
+mod orphan;
+
 /// Errors from the router manager.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -296,6 +298,16 @@ impl RouterManager {
     /// Starts the bundled router, or reuses a running one if `allow_external` is set
     /// and a SAM bridge already answers on the port.
     pub async fn start(cfg: RouterConfig, allow_external: bool) -> Result<Self> {
+        // A router of ours left running by an earlier Torrente that could not stop it
+        // (killed, crashed): stopped first, never adopted.
+        if orphan::stop_leftover(&cfg.data_dir).await {
+            for _ in 0..25 {
+                if !sam_available(&cfg.sam_config()).await {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
         let sam = cfg.sam_config();
         if sam_available(&sam).await {
             if allow_external {
@@ -331,6 +343,9 @@ impl RouterManager {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
         let child = cmd.spawn().map_err(Error::Spawn)?;
+        if let Some(pid) = child.id() {
+            orphan::remember(&cfg.data_dir, pid);
+        }
         let m = Self::with_mode(cfg, RouterMode::Bundled);
         *m.shared.child.lock().await = Some(child);
         m.spawn_monitor();
@@ -455,6 +470,7 @@ impl RouterManager {
             let _ = child.kill().await;
             let _ = child.wait().await;
         }
+        orphan::forget(&self.cfg.data_dir);
         self.set_status(RouterStatus::Down);
     }
 }
