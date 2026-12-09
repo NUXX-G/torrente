@@ -98,6 +98,7 @@ impl App {
                 paused: false,
                 sequential: None,
                 choose_files: false,
+                network: Default::default(),
             })
             .await
             .map(|_| format!("{done}: {title}"))

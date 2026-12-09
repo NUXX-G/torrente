@@ -61,6 +61,13 @@ pub enum Request {
         id: String,
         on: bool,
     },
+    SetNetwork {
+        id: String,
+        net: crate::api::Net,
+    },
+    SetClearnet {
+        cfg: crate::config::Clearnet,
+    },
     ChooseFiles {
         id: String,
         wanted: Vec<bool>,
@@ -172,6 +179,8 @@ async fn dispatch(api: &dyn Api, req: Request) -> Reply {
         }
         Request::SetSequential { id, on } => api.set_sequential(&id, on).await.map(ok),
         Request::ChooseFiles { id, wanted } => api.choose_files(&id, wanted).await.map(ok),
+        Request::SetNetwork { id, net } => api.set_network(&id, net).await.map(ok),
+        Request::SetClearnet { cfg } => api.set_clearnet(cfg).await.map(ok),
         Request::SetGlobalLimits { down, up } => api.set_global_limits(down, up).await.map(ok),
         Request::SetTorrentLimits { id, down, up } => {
             api.set_torrent_limits(&id, down, up).await.map(ok)
@@ -436,6 +445,13 @@ impl Api for IpcClient {
         })
         .await
     }
+    async fn set_network(&self, id: &str, net: crate::api::Net) -> ApiResult<()> {
+        self.call_as(Request::SetNetwork { id: id.into(), net })
+            .await
+    }
+    async fn set_clearnet(&self, cfg: crate::config::Clearnet) -> ApiResult<()> {
+        self.call_as(Request::SetClearnet { cfg }).await
+    }
     async fn choose_files(&self, id: &str, wanted: Vec<bool>) -> ApiResult<()> {
         self.call_as(Request::ChooseFiles {
             id: id.into(),
@@ -547,6 +563,7 @@ mod tests {
                 session_uptime_secs: None,
                 schedule: None,
                 remote: None,
+                clearnet: Default::default(),
             })
         }
         async fn list(&self) -> ApiResult<Vec<TorrentInfo>> {
@@ -616,6 +633,7 @@ mod tests {
                 paused: false,
                 sequential: None,
                 choose_files: false,
+                network: Default::default(),
             })
             .await
             .unwrap();

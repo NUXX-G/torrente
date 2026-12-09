@@ -185,6 +185,7 @@ impl Demo {
             verdict: done.then(|| "clean".into()),
             awaiting_files: false,
             no_peers_secs: None,
+            network: Default::default(),
         }
     }
 }
@@ -245,6 +246,7 @@ impl Api for Demo {
             session_uptime_secs: Some(5_400 + self.started.elapsed().as_secs()),
             schedule: None,
             remote: None,
+            clearnet: Default::default(),
         })
     }
 

@@ -84,6 +84,7 @@ pub async fn command(api: &dyn Api, cmd: &Command) -> Result<()> {
                         paused: *paused,
                         sequential: sequential.then_some(true),
                         choose_files: false,
+                        network: Default::default(),
                     })
                     .await?;
                 println!("added {id}");
@@ -232,6 +233,7 @@ async fn search(
                 paused: false,
                 sequential: None,
                 choose_files: false,
+                network: Default::default(),
             })
             .await?;
         println!("added {id}: {}", clean(&r.title));
@@ -913,6 +915,7 @@ mod tests {
             verdict: None,
             awaiting_files: false,
             no_peers_secs: None,
+            network: Default::default(),
         }
     }
 

@@ -27,6 +27,17 @@ pub const DEFAULT_TRACKERS: &[&str] = &[
     "udp://opentracker.dg2.i2p:6969/",
 ];
 
+/// Default normal-network trackers, used only for torrents moved there that bring none of
+/// their own. Long-running public trackers that keep no logs beyond the swarm itself.
+pub const DEFAULT_CLEARNET_TRACKERS: &[&str] = &[
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.demonii.com:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "http://tracker.opentrackr.org:1337/announce",
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -35,6 +46,7 @@ pub struct Config {
     pub router: Router,
     pub privacy: Privacy,
     pub bittorrent: BitTorrent,
+    pub clearnet: Clearnet,
     pub scan: Scan,
     pub rss: Rss,
     pub search: Search,
@@ -302,6 +314,131 @@ impl Default for BitTorrent {
     }
 }
 
+/// How normal-network connections leave the computer.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ClearnetRoute {
+    /// Direct (optionally bound to `bind_address`, e.g. a VPN's address). Fastest; peers and
+    /// trackers see the IP the connection comes from.
+    #[default]
+    Direct,
+    /// Through the SOCKS5 proxy in `proxy` (e.g. a VPN provider's proxy). TCP only.
+    Proxy,
+    /// Through Tor. Slow and TCP only; peers see a Tor exit instead of your IP.
+    Tor,
+}
+
+/// The normal network: used only for the torrents the user moves there (Torrente offers it
+/// when a torrent finds nobody on I2P).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Clearnet {
+    /// Offer the normal network after this many seconds without a single peer on I2P
+    /// (0 = never offer it).
+    pub offer_after_secs: u64,
+    pub route: ClearnetRoute,
+    /// Local address every normal-network connection uses (your VPN's address). Empty = any.
+    /// While it is missing (VPN down), normal-network traffic stops.
+    pub bind_address: Option<String>,
+    /// SOCKS5 proxy for `route = "proxy"`: `host:port` or `socks5://user:pass@host:port`.
+    pub proxy: Option<String>,
+    /// Accept incoming connections (direct route only). Faster; the port is open only while
+    /// Torrente runs and some torrent uses the normal network.
+    pub incoming: bool,
+    /// Port for incoming connections; 0 = a random one on every start.
+    pub listen_port: u16,
+    pub dht: bool,
+    pub pex: bool,
+    pub udp_trackers: bool,
+    /// Trackers for torrents moved to the normal network that have none of their own.
+    pub trackers: Vec<String>,
+    /// Allow peers and trackers with private / local addresses (LAN).
+    pub allow_local_peers: bool,
+}
+
+impl Default for Clearnet {
+    fn default() -> Self {
+        Clearnet {
+            offer_after_secs: 60,
+            route: ClearnetRoute::Direct,
+            bind_address: None,
+            proxy: None,
+            incoming: true,
+            listen_port: 0,
+            dht: true,
+            pex: true,
+            udp_trackers: true,
+            trackers: DEFAULT_CLEARNET_TRACKERS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            allow_local_peers: false,
+        }
+    }
+}
+
+/// A parsed SOCKS5 proxy setting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxySpec {
+    pub addr: String,
+    pub auth: Option<(String, String)>,
+}
+
+impl Clearnet {
+    /// Parses `proxy` (`host:port` or `socks5://[user:pass@]host:port`).
+    pub fn proxy_spec(&self) -> Result<Option<ProxySpec>, String> {
+        let Some(p) = self
+            .proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        else {
+            return Ok(None);
+        };
+        let with_scheme = if p.contains("://") {
+            p.to_owned()
+        } else {
+            format!("socks5://{p}")
+        };
+        let u = url::Url::parse(&with_scheme).map_err(|e| format!("proxy {p}: {e}"))?;
+        if !matches!(u.scheme(), "socks5" | "socks5h") {
+            return Err(format!("proxy {p}: only SOCKS5 proxies are supported"));
+        }
+        let host = u.host_str().ok_or(format!("proxy {p}: no host"))?;
+        let port = u.port().ok_or(format!("proxy {p}: no port"))?;
+        let auth = (!u.username().is_empty()).then(|| {
+            let dec = |s: &str| {
+                percent_encoding::percent_decode_str(s)
+                    .decode_utf8_lossy()
+                    .into_owned()
+            };
+            (dec(u.username()), dec(u.password().unwrap_or("")))
+        });
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        let addr = if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        Ok(Some(ProxySpec { addr, auth }))
+    }
+
+    pub fn bind_ip(&self) -> Result<Option<std::net::IpAddr>, String> {
+        match self
+            .bind_address
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None => Ok(None),
+            Some(s) => s
+                .parse()
+                .map(Some)
+                .map_err(|_| format!("clearnet.bind_address {s} is not an IP address")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct EngineConfig {
@@ -550,14 +687,34 @@ impl Config {
         write_private(path, format!("{header}{text}").as_bytes()).map_err(ConfigError::Write)
     }
 
-    /// Enforces the non-negotiable rules: no internet trackers, feeds or mirrors.
+    /// Checks the configuration: I2P lists hold only I2P addresses, normal-network lists
+    /// only normal-network ones, and nothing that would leak more than the user chose.
     pub fn validate(&self) -> Result<(), ConfigError> {
         for t in &self.bittorrent.trackers {
             if !is_i2p_url(t) {
                 return Err(ConfigError::Invalid(format!(
-                    "tracker {t} is not an .i2p address (only I2P trackers are allowed)"
+                    "tracker {t} is not an .i2p address (normal-network trackers go in [clearnet] trackers)"
                 )));
             }
+        }
+        for t in &self.clearnet.trackers {
+            let ok = url::Url::parse(t).is_ok_and(|u| {
+                matches!(u.scheme(), "http" | "https" | "udp") && u.host_str().is_some()
+            });
+            if !ok || is_i2p_url(t) {
+                return Err(ConfigError::Invalid(format!(
+                    "clearnet tracker {t} must be an http, https or udp URL outside I2P"
+                )));
+            }
+        }
+        self.clearnet.proxy_spec().map_err(ConfigError::Invalid)?;
+        self.clearnet.bind_ip().map_err(ConfigError::Invalid)?;
+        if self.clearnet.route == ClearnetRoute::Proxy
+            && self.clearnet.proxy_spec().ok().flatten().is_none()
+        {
+            return Err(ConfigError::Invalid(
+                "clearnet.route = \"proxy\" needs clearnet.proxy (host:port)".into(),
+            ));
         }
         for f in &self.rss.feeds {
             if !is_i2p_url(&f.url) {

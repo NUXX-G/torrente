@@ -219,6 +219,7 @@ impl Remote {
                         paused: false,
                         sequential: None,
                         choose_files: false,
+                        network: Default::default(),
                     })
                     .await
                     .map(|_| ())

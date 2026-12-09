@@ -43,6 +43,7 @@ fn torrent() -> TorrentInfo {
         verdict: None,
         awaiting_files: false,
         no_peers_secs: None,
+        network: Default::default(),
     }
 }
 
@@ -74,6 +75,7 @@ impl Api for Fake {
             session_uptime_secs: None,
             schedule: None,
             remote: None,
+            clearnet: Default::default(),
         })
     }
     async fn list(&self) -> ApiResult<Vec<TorrentInfo>> {

@@ -35,6 +35,9 @@ pub fn engine_settings(cfg: &Config) -> EngineSettings {
         },
         default_trackers: bt.trackers.clone(),
         add_default_trackers: bt.add_default_trackers_to_magnets,
+        clear_default_trackers: cfg.clearnet.trackers.clone(),
+        clear_pex: cfg.clearnet.pex,
+        clear_connect_timeout: Duration::from_secs(15),
     }
 }
 

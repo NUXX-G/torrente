@@ -121,6 +121,9 @@ pub struct TorrentInfo {
     /// known, or while paused / blocked). Front-ends warn after a minute.
     #[serde(default)]
     pub no_peers_secs: Option<u64>,
+    /// The network the torrent uses.
+    #[serde(default)]
+    pub network: Net,
 }
 
 impl From<&TorrentSnapshot> for TorrentInfo {
@@ -165,6 +168,7 @@ impl From<&TorrentSnapshot> for TorrentInfo {
             verdict: None,
             awaiting_files: s.awaiting_files,
             no_peers_secs: s.lonely.map(|d| d.as_secs()),
+            network: s.network.into(),
         }
     }
 }
@@ -388,6 +392,9 @@ pub struct Status {
     /// `.b32.i2p` address of the remote control while it is served.
     #[serde(default)]
     pub remote: Option<String>,
+    /// The normal network (used only by the torrents moved there).
+    #[serde(default)]
+    pub clearnet: ClearnetStatus,
 }
 
 pub use crate::config::{RssFeed, RssRule, ScheduleAction, ScheduleRule, Scheduler};
@@ -490,6 +497,9 @@ pub struct AddRequest {
     /// Ask which files to download before starting (torrents with several files).
     #[serde(default)]
     pub choose_files: bool,
+    /// Network to start on (I2P unless the user asks otherwise).
+    #[serde(default)]
+    pub network: Net,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -537,6 +547,14 @@ pub trait Api: Send + Sync {
         Err(ApiError::new("not supported"))
     }
     async fn set_sequential(&self, id: &str, on: bool) -> ApiResult<()>;
+    /// Moves a torrent to another network.
+    async fn set_network(&self, _id: &str, _net: Net) -> ApiResult<()> {
+        Err(ApiError::new("not supported"))
+    }
+    /// Replaces the [clearnet] settings (validated, saved; the normal network is rebuilt).
+    async fn set_clearnet(&self, _cfg: crate::config::Clearnet) -> ApiResult<()> {
+        Err(ApiError::new("not supported"))
+    }
     /// Bytes per second, 0 = unlimited.
     async fn set_global_limits(&self, down: u64, up: u64) -> ApiResult<()>;
     async fn set_torrent_limits(&self, id: &str, down: u64, up: u64) -> ApiResult<()>;
@@ -599,4 +617,71 @@ mod tests {
         assert_eq!(clean("c1\u{9b}31m"), "c1\u{FFFD}31m");
         assert_eq!(clean("ñandú 日本"), "ñandú 日本");
     }
+}
+
+/// A torrent's network, as the API shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Net {
+    #[default]
+    I2p,
+    Clear,
+}
+
+impl Net {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Net::I2p => "i2p",
+            Net::Clear => "clear",
+        }
+    }
+}
+
+impl From<torrente_bt::Network> for Net {
+    fn from(n: torrente_bt::Network) -> Net {
+        match n {
+            torrente_bt::Network::I2p => Net::I2p,
+            torrente_bt::Network::Clear => Net::Clear,
+        }
+    }
+}
+
+impl From<Net> for torrente_bt::Network {
+    fn from(n: Net) -> torrente_bt::Network {
+        match n {
+            Net::I2p => torrente_bt::Network::I2p,
+            Net::Clear => torrente_bt::Network::Clear,
+        }
+    }
+}
+
+impl std::str::FromStr for Net {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Net, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "i2p" => Ok(Net::I2p),
+            "clear" | "clearnet" | "normal" | "internet" => Ok(Net::Clear),
+            _ => Err(format!("unknown network {s:?} (use i2p or clear)")),
+        }
+    }
+}
+
+/// State of the normal network.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ClearnetStatus {
+    /// direct, proxy or tor.
+    pub route: String,
+    /// Set up (some torrent uses it).
+    pub active: bool,
+    /// Its kill switch is released (route working).
+    pub online: bool,
+    /// Port open for incoming connections, while it is.
+    pub listen_port: Option<u16>,
+    pub bind_address: Option<String>,
+    pub proxy: Option<String>,
+    /// Seconds without peers on I2P before the normal network is offered (0 = never).
+    pub offer_after_secs: u64,
+    /// Torrents on the normal network.
+    pub torrents: usize,
+    pub error: Option<String>,
 }

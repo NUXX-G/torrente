@@ -225,6 +225,7 @@ impl Service {
                 paused: false,
                 sequential: r.sequential.then_some(true),
                 choose_files: false,
+                network: Default::default(),
             };
             let outcome = self.add_request(req).await;
             let mut feeds = self.rss.feeds.lock().expect("rss");

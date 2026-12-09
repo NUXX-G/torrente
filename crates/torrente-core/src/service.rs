@@ -31,6 +31,7 @@ use crate::torrents;
 use crate::web::{HostConnector, SamWeb};
 
 mod automation;
+mod clearnet;
 mod remote;
 
 /// Remote-control state shared with `service/remote.rs`.
@@ -101,6 +102,8 @@ pub struct Service {
     /// SAM endpoint of the live main session (`None` = kill switch).
     live_sam: Mutex<Option<SamConfig>>,
     remote: RemoteRuntime,
+    /// The normal network (created only while some torrent uses it).
+    clear: clearnet::ClearRuntime,
 }
 
 impl std::fmt::Debug for Service {
@@ -211,11 +214,13 @@ impl Service {
                 address: Mutex::new(None),
                 restart: watch::channel(0).0,
             },
+            clear: clearnet::ClearRuntime::default(),
         });
         *svc.sched.user_limits.lock().expect("sched") = (down, up);
         tokio::spawn(svc.clone().supervise());
         svc.spawn_automation();
         tokio::spawn(svc.clone().remote_loop());
+        tokio::spawn(svc.clone().clearnet_loop());
         Ok(svc)
     }
 
@@ -590,6 +595,7 @@ impl Service {
         let mut opts = AddOptions::new(self.quarantine.dir_for(&id));
         opts.paused = req.paused;
         opts.choose_files = req.choose_files;
+        opts.network = req.network.into();
         opts.sequential = req
             .sequential
             .unwrap_or(cfg.bittorrent.sequential_by_default);
@@ -677,6 +683,7 @@ impl Api for Service {
             session_uptime_secs: info.since.map(|t| t.elapsed().as_secs()),
             schedule: self.schedule_label(),
             remote: self.remote_address(),
+            clearnet: self.clearnet_status(),
         })
     }
 
@@ -782,6 +789,31 @@ impl Api for Service {
             .announce_now(parse_id(id)?)
             .await
             .map_err(ApiError::new)
+    }
+
+    async fn set_network(&self, id: &str, net: crate::api::Net) -> ApiResult<()> {
+        let id = parse_id(id)?;
+        self.engine
+            .set_network(id, net.into())
+            .await
+            .map_err(ApiError::new)?;
+        // Saved at once: after a restart the torrent stays where the user put it.
+        if let Ok(r) = self.engine.resume_data(id).await {
+            let st = self.state.clone();
+            let bytes = r.to_bytes();
+            let _ = tokio::task::spawn_blocking(move || st.put_torrent(&id.0, &bytes)).await;
+        }
+        Ok(())
+    }
+
+    async fn set_clearnet(&self, cfg: crate::config::Clearnet) -> ApiResult<()> {
+        self.update_config(|c| c.clearnet = cfg).await?;
+        let mut s = self.engine.settings();
+        s.clear_default_trackers = self.config().clearnet.trackers;
+        s.clear_pex = self.config().clearnet.pex;
+        self.engine.set_settings(s);
+        self.clear.restart.send_modify(|g| *g += 1);
+        Ok(())
     }
 
     async fn choose_files(&self, id: &str, wanted: Vec<bool>) -> ApiResult<()> {
@@ -948,6 +980,7 @@ impl Api for Service {
         self.shutdown_tx.send_replace(true);
         self.web.disable().await;
         self.engine.shutdown().await;
+        self.stop_clearnet();
         if let Some(s) = self.current.lock().expect("current").take() {
             tokio::spawn(async move { s.close().await });
         }
@@ -1019,6 +1052,7 @@ mod tests {
                 paused: false,
                 sequential: None,
                 choose_files: false,
+                network: Default::default(),
             })
             .await
             .unwrap();
@@ -1029,6 +1063,83 @@ mod tests {
         let detail = svc.detail(&id).await.unwrap();
         assert_eq!(detail.files.len(), 1);
         assert!(svc.detail("zz").await.is_err());
+        svc.shutdown().await.unwrap();
+        stopped(&svc).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn normal_network_opens_only_while_used() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::under(d.path());
+        let sam = SamConfig {
+            tcp_port: 1,
+            ..SamConfig::default()
+        };
+        let mut cfg = test_cfg();
+        // No UDP/DHT in tests: nothing leaves this machine.
+        cfg.clearnet.dht = false;
+        cfg.clearnet.udp_trackers = false;
+        cfg.clearnet.trackers.clear();
+        let svc = Service::start(
+            paths.clone(),
+            cfg.clone(),
+            ServiceOptions {
+                sam_override: Some(sam.clone()),
+                ..ServiceOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        let src = d.path().join("share");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("y.bin"), vec![2u8; 10_000]).unwrap();
+        let t = torrente_bt::create::create_torrent(&src, &Default::default()).unwrap();
+        let id = svc
+            .add(AddRequest {
+                source: AddSource::Torrent(t),
+                save_dir: Some(d.path().into()),
+                paused: false,
+                sequential: None,
+                choose_files: false,
+                network: Default::default(),
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let st = svc.status().await.unwrap();
+        assert!(
+            !st.clearnet.active,
+            "nothing open while every torrent is on I2P"
+        );
+        assert_eq!(svc.list().await.unwrap()[0].network, crate::api::Net::I2p);
+
+        svc.set_network(&id, crate::api::Net::Clear).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !svc.status().await.unwrap().clearnet.active {
+            assert!(Instant::now() < deadline, "normal network never opened");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let st = svc.status().await.unwrap().clearnet;
+        assert!(st.online);
+        assert_eq!(st.route, "direct");
+        assert_eq!(st.torrents, 1);
+        let port = st.listen_port.unwrap();
+        assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
+        assert_eq!(svc.list().await.unwrap()[0].network, crate::api::Net::Clear);
+
+        // Paused: after a short while the port closes.
+        svc.pause(&id).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while svc.status().await.unwrap().clearnet.active {
+            assert!(Instant::now() < deadline, "normal network never closed");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+        // The choice is saved: after a restart the torrent stays on the normal network.
+        let saved = svc.state.torrents().unwrap();
+        let r = torrente_bt::ResumeData::from_bytes(&saved[0]).unwrap();
+        assert_eq!(r.network, torrente_bt::Network::Clear);
         svc.shutdown().await.unwrap();
         stopped(&svc).await;
     }

@@ -838,6 +838,7 @@ impl App {
                 paused: false,
                 sequential: None,
                 choose_files: false,
+                network: Default::default(),
             })
             .await
             .map_err(|e| e.0)
