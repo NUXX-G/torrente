@@ -288,6 +288,85 @@ async fn waits_for_the_choice_of_files() {
     assert!(!s.awaiting_files);
 }
 
+/// Padding files (BEP 47) are hidden from the user: choices and priorities count only the
+/// files the user sees.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn padding_files_do_not_shift_the_choice() {
+    let net = MemoryNetwork::new();
+    let seed_t = net.node(15);
+    let leech_t = net.node(16);
+    let piece = 64 * 1024;
+    let a = data(100_000, 3);
+    let pad = vec![0u8; 2 * piece - a.len()];
+    let b = data(90_000, 4);
+    let all: Vec<u8> = [a.clone(), pad.clone(), b.clone()].concat();
+    let pieces: Vec<u8> = all
+        .chunks(piece)
+        .flat_map(|c| Sha1::digest(c).to_vec())
+        .collect();
+    let file = |name: &str, len: usize, attr: Option<&str>| {
+        let mut d = vec![
+            ("length", Value::Int(len as i64)),
+            ("path", Value::List(vec![Value::bytes(name)])),
+        ];
+        if let Some(a) = attr {
+            d.push(("attr", Value::bytes(a)));
+        }
+        Value::dict(d)
+    };
+    let info = Value::dict([
+        ("name", Value::bytes("set")),
+        ("piece length", Value::Int(piece as i64)),
+        ("pieces", Value::Bytes(pieces)),
+        (
+            "files",
+            Value::List(vec![
+                file("a.bin", a.len(), None),
+                file(".pad", pad.len(), Some("p")),
+                file("b.bin", b.len(), None),
+            ]),
+        ),
+    ]);
+    let meta = Arc::new(Metainfo::from_bytes(&Value::dict([("info", info)]).encode()).unwrap());
+    let seed_dir = tempfile::tempdir().unwrap();
+    write_files(
+        seed_dir.path(),
+        &[("a.bin", a.clone()), ("b.bin", b.clone())],
+    );
+    let seeder = Engine::new(seed_t.clone(), settings());
+    seeder
+        .add(
+            Source::Metainfo(meta.clone()),
+            AddOptions::new(seed_dir.path().into()),
+        )
+        .unwrap();
+    wait_for(&seeder, |s| s.state == TorrentState::Seeding, 20).await;
+
+    let leech_dir = tempfile::tempdir().unwrap();
+    let leecher = Engine::new(leech_t.clone(), settings());
+    let mut opts = AddOptions::new(leech_dir.path().into());
+    opts.choose_files = true;
+    let id = leecher.add(Source::Metainfo(meta.clone()), opts).unwrap();
+    wait_for(&leecher, |s| s.awaiting_files, 10).await;
+    let d = leecher.detail(id).await.unwrap();
+    assert_eq!(d.files.len(), 2, "the padding file is not shown");
+    // Second visible file only.
+    leecher
+        .choose_files(id, vec![FilePriority::Skip, FilePriority::Normal])
+        .await
+        .unwrap();
+    leecher
+        .add_peers(id, vec![seed_t.local()], PeerSource::Manual)
+        .await
+        .unwrap();
+    wait_for(&leecher, |s| s.state == TorrentState::Completed, 60).await;
+    assert_eq!(
+        std::fs::read(leech_dir.path().join("set/b.bin")).unwrap(),
+        b
+    );
+    assert!(!leech_dir.path().join("set/a.bin").exists());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn counts_time_without_peers() {
     let net = MemoryNetwork::new();

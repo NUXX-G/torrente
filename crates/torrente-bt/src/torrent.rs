@@ -927,13 +927,19 @@ impl Actor {
             TorrentCmd::Stop(..) => {}
             TorrentCmd::SetNetwork(net) => self.switch_network(net),
             TorrentCmd::ChooseFiles(prio) => {
-                if self
-                    .meta
-                    .as_ref()
-                    .is_some_and(|m| m.files.len() == prio.len())
-                {
-                    self.file_prio = prio;
-                    self.apply_priorities();
+                // One flag per file the user sees (padding files are hidden).
+                if let Some(m) = self.meta.as_ref() {
+                    let real: Vec<usize> = (0..m.files.len())
+                        .filter(|&i| !m.files[i].padding)
+                        .collect();
+                    if real.len() == prio.len() {
+                        let mut full = vec![FilePriority::Normal; m.files.len()];
+                        for (k, &i) in real.iter().enumerate() {
+                            full[i] = prio[k];
+                        }
+                        self.file_prio = full;
+                        self.apply_priorities();
+                    }
                 }
                 self.awaiting_files = false;
                 self.user_paused = false;
@@ -944,7 +950,14 @@ impl Actor {
                 }
                 self.update_all_interest();
             }
-            TorrentCmd::SetFilePriority(i, p) => {
+            TorrentCmd::SetFilePriority(shown, p) => {
+                // `shown` counts the files the user sees (padding files are hidden).
+                let i = self.meta.as_ref().and_then(|m| {
+                    (0..m.files.len())
+                        .filter(|&i| !m.files[i].padding)
+                        .nth(shown)
+                });
+                let Some(i) = i else { return };
                 if i < self.file_prio.len() {
                     let was_complete = self.pm.as_ref().is_some_and(|pm| pm.is_complete());
                     self.file_prio[i] = p;
