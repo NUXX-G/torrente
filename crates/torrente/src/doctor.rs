@@ -304,9 +304,12 @@ pub async fn run(paths: &Paths, loaded: Result<Config, String>, sam: Option<Sock
         r.ok("no logs are written");
     }
     r.ok(format!(
-        "{} I2P trackers configured; internet trackers and peers are refused",
+        "{} I2P trackers configured; torrents on I2P use no internet tracker or peer",
         cfg.bittorrent.trackers.len()
     ));
+
+    // The normal network (only for torrents the user moves there).
+    clearnet(&mut r, &cfg, running.as_ref()).await;
 
     // Antimalware.
     if cfg.scan.clamav {
@@ -364,6 +367,126 @@ pub async fn run(paths: &Paths, loaded: Result<Config, String>, sam: Option<Sock
         (f, w) => println!("{f} problem(s) and {w} warning(s): see the → lines for what to do."),
     }
     r.fails == 0
+}
+
+/// Checks of the normal network's route. Only local probes: a proxy elsewhere is not
+/// contacted.
+async fn clearnet(r: &mut Report, cfg: &Config, running: Option<&torrente_core::api::Status>) {
+    use torrente_core::config::{ClearnetEncryption, ClearnetRoute};
+    let c = &cfg.clearnet;
+    if c.offer_after_secs == 0 {
+        r.info("normal network: never offered (torrents move only with `n` or `torrente net`)");
+    } else {
+        r.ok(format!(
+            "normal network: offered after {} s without peers on I2P, never used without asking",
+            c.offer_after_secs
+        ));
+    }
+    let bind = match c.bind_ip() {
+        Ok(b) => b,
+        Err(e) => {
+            r.fail(
+                format!("clearnet.bind_address: {e}"),
+                "set it to your VPN's local address, or remove it",
+            );
+            return;
+        }
+    };
+    match c.route {
+        ClearnetRoute::Direct => match bind {
+            Some(ip) => {
+                if std::net::UdpSocket::bind((ip, 0)).is_ok() {
+                    r.ok(format!(
+                        "normal network: direct, only through {ip} (stops if it goes away)"
+                    ));
+                } else {
+                    r.warn(
+                        format!(
+                            "normal network: {ip} is not on this computer now: its traffic is \
+                             stopped (kill switch)"
+                        ),
+                        "connect the VPN that owns this address, or change clearnet.bind_address",
+                    );
+                }
+            }
+            None => {
+                let used = running.is_some_and(|s| s.clearnet.torrents > 0);
+                let what = "normal network: direct route, peers and trackers see your real IP \
+                            (unless a VPN carries all your traffic)";
+                let fix = "use a VPN and set clearnet.bind_address to its address, or set \
+                           clearnet.route = \"proxy\" or \"tor\" (Settings screen: c)";
+                if used {
+                    r.warn(what, fix);
+                } else {
+                    r.info(format!("{what}; no torrent uses it now. To hide it: {fix}"));
+                }
+            }
+        },
+        ClearnetRoute::Proxy => match c.proxy_spec() {
+            Ok(Some(p)) => {
+                let local = p.addr.starts_with("127.") || p.addr.starts_with("localhost:");
+                if local {
+                    let up = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        tokio::net::TcpStream::connect(&p.addr),
+                    )
+                    .await
+                    .is_ok_and(|s| s.is_ok());
+                    if up {
+                        r.ok(format!("normal network: through the proxy {}", p.addr));
+                    } else {
+                        r.warn(
+                            format!(
+                                "normal network: the proxy {} does not answer: its traffic is \
+                                 stopped (kill switch)",
+                                p.addr
+                            ),
+                            "start the proxy, or change clearnet.proxy",
+                        );
+                    }
+                } else {
+                    r.ok(format!(
+                        "normal network: through the proxy {} (not contacted here)",
+                        p.addr
+                    ));
+                }
+            }
+            Ok(None) => r.fail(
+                "clearnet.route = \"proxy\" but clearnet.proxy is empty",
+                "set clearnet.proxy (host:port), or press x on the Settings screen",
+            ),
+            Err(e) => r.fail(format!("clearnet.proxy: {e}"), "fix clearnet.proxy"),
+        },
+        ClearnetRoute::Tor => {
+            r.ok("normal network: through Tor (slow; no incoming connections, DHT or UDP trackers)")
+        }
+    }
+    match c.encryption {
+        ClearnetEncryption::Prefer => {
+            r.ok("normal network: encrypted connections preferred (plain only if the peer can't)")
+        }
+        ClearnetEncryption::Require => r.ok("normal network: encrypted connections only"),
+    }
+    if c.allow_local_peers {
+        r.warn(
+            "clearnet.allow_local_peers is on: peers and trackers on your local network are allowed",
+            "turn it off unless you test with a local swarm",
+        );
+    }
+    if let Some(s) = running {
+        let n = &s.clearnet;
+        if n.active {
+            r.info(format!(
+                "normal network open now for {} torrent(s){}",
+                n.torrents,
+                n.listen_port
+                    .map(|p| format!(", listening on port {p}"))
+                    .unwrap_or_default()
+            ));
+        } else {
+            r.info("normal network closed now (no torrent uses it): no port is open for it");
+        }
+    }
 }
 
 #[cfg(test)]

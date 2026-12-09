@@ -7,8 +7,8 @@
 <h1 align="center">Torrente</h1>
 
 <p align="center">
-  <b>A BitTorrent client for the terminal that works <i>only</i> over I2P.<br>
-  Your IP address never reaches a peer or a tracker.</b>
+  <b>A private BitTorrent client for the terminal.<br>
+  I2P first. The normal network only for the torrents you choose, over the route you choose.</b>
 </p>
 
 <p align="center">
@@ -20,10 +20,19 @@
 </p>
 
 Most BitTorrent clients show your IP address to every peer in a swarm, and anyone can
-collect it. Torrente sends all of its BitTorrent traffic through
-[I2P](https://geti2p.net/), an anonymous network. Peers and trackers only see an I2P
-address. There is no "hybrid" mode, no fallback to the normal internet and no switch to
-make it leak. If the I2P connection drops, Torrente stops all transfers until it is back.
+collect it. Torrente is built to give you as much privacy and security as possible while
+still downloading what you ask for.
+
+Every torrent starts on [I2P](https://geti2p.net/), an anonymous network, where peers and
+trackers only see an I2P address. I2P is small, though, and many torrents have nobody
+there. When a torrent finds no one on I2P for a minute, Torrente **asks** whether you want
+to move that torrent, and only that one, to the normal network. It explains what the move
+reveals and which route it would take: direct (ideally through your VPN), a SOCKS5 proxy
+or Tor. Nothing moves without your answer. Each network has its own kill switch: if its
+connection drops, its traffic stops until it is back.
+
+When you close Torrente, nothing of it keeps running: no background service, no tray icon,
+no autostart, no open port.
 
 It installs with one command, sets itself up with a short assistant, includes its own I2P
 router ([i2pd](https://i2pd.website/)), and quarantines every finished download until it
@@ -46,6 +55,7 @@ has been checked for malware.
 - [Install](#install)
 - [Quick start](#quick-start)
 - [How the privacy works](#how-the-privacy-works)
+- [The normal network](#the-normal-network)
 - [Security](#security)
 - [Speed: what to expect](#speed-what-to-expect)
 - [Screenshots](#screenshots)
@@ -56,36 +66,45 @@ has been checked for malware.
 
 ## Features
 
--  **I2P only.** Every peer connection, tracker announce and DHT message goes through the
-  I2P router's SAM bridge. Non-`.i2p` trackers are ignored, IPv4/IPv6 peers are refused and
-  no internet DNS lookup is ever made.
--  **Kill switch, always on.** If the router or the SAM session drops, all traffic stops
-  at once and resumes only when the session is back. It cannot be turned off.
--  **Batteries included.** The I2P router ships with Torrente. You can also use your own
+- **I2P first.** Every torrent starts on I2P: peer connections, tracker announces and DHT
+  messages go through the I2P router's SAM bridge. While a torrent is on I2P it uses no
+  internet tracker, no IP peer and no DNS lookup.
+- **The normal network, when you choose it.** A torrent without peers on I2P gets a
+  one-time offer to move to the normal network. You can also move any torrent either way
+  with one key (`n`) or `torrente net`. Each torrent uses exactly one network at a time.
+- **Your route on the normal network.** Direct, bound to your VPN's address (traffic stops
+  if the VPN goes away), through a SOCKS5 proxy, or through Tor. Connections are encrypted
+  (MSE), local network addresses are refused, and the identity used there is separate from
+  the I2P one.
+- **Kill switch for each network, always on.** If the I2P session drops, I2P traffic stops.
+  If the normal network's route fails (VPN gone, proxy down, Tor not ready), its traffic
+  stops. It cannot be turned off.
+- **Nothing in the background.** The normal network opens only while a torrent uses it and
+  closes by itself shortly after. When Torrente closes, the router it started and every port
+  close with it, even if the terminal window is just closed. No service, no autostart.
+- **Batteries included.** The I2P router ships with Torrente. You can also use your own
   i2pd or Java I2P.
--  **Quarantine for downloads.** Finished files are checked before they reach your
+- **Quarantine for downloads.** Finished files are checked before they reach your
   folder: file-type checks (executables in disguise, double extensions, mismatched content),
   ClamAV if installed, and optional online lookups that send **only file hashes**, over Tor.
   Torrente never opens or runs what it downloads.
--  **Tunnel profiles.** *Maximum anonymity* (3 hops) is the default. *Balanced* and *Fast*
+- **Tunnel profiles.** *Maximum anonymity* (3 hops) is the default. *Balanced* and *Fast*
   are available, and Torrente warns you about what you give up with them.
--  **Identity of your choice.** By default you get a new I2P address on every start, so
+- **Identity of your choice.** By default you get a new I2P address on every start, so
   sessions cannot be linked. You can choose a persistent identity for long-term seeding.
--  **Local privacy.** No logs by default. The local state (torrent list, identity, scan
+- **Local privacy.** No logs by default. The local state (torrent list, identity, scan
   cache) can be encrypted with a password (Argon2id + XChaCha20-Poly1305).
--  **Built for high latency.** Adaptive request pipelining and timeouts, rarest-first and
-  endgame, a long-lived SAM session, UDP announces and the I2P DHT, so it gets as much
-  speed as the tunnels allow.
--  **Complete client.** Magnet links, `.torrent` files, PEX, the I2P DHT, file priorities,
-  sequential download, queue, ratio and seeding-time limits, per-torrent and global speed
-  limits, and torrent creation.
--  **Automation.** `.i2p` RSS feeds with download rules, search of `.i2p` sources, and a
+- **Complete client.** Magnet links, `.torrent` files, choosing which files to download
+  before it starts, PEX, DHT, file priorities, sequential download, queue, ratio and
+  seeding-time limits, per-torrent and global speed limits, and torrent creation.
+- **Automation.** `.i2p` RSS feeds with download rules, search of `.i2p` sources, and a
   scheduler for speed limits and pauses by day and time.
--  **Remote control over I2P** (off by default). Plain web pages with no JavaScript, served
+- **Remote control over I2P** (off by default). Plain web pages with no JavaScript, served
   on their own I2P address and protected with a password.
--  **Terminal interface** in English and Spanish, with mouse support, vim keys and an
-  ASCII mode, plus subcommands for scripts (`torrente add`, `list`, `status --json`…).
--  **Zero telemetry.** Torrente never checks for updates on its own. `torrente update`
+- **Terminal interface** in English and Spanish, with mouse support, vim keys, an ASCII
+  mode and drag-and-drop of `.torrent` files and magnets, plus subcommands for scripts
+  (`torrente add`, `list`, `status --json`…).
+- **Zero telemetry.** Torrente never checks for updates on its own. `torrente update`
   runs only when you ask for it, goes over Tor and verifies a signature before replacing
   anything.
 
@@ -96,17 +115,15 @@ Check how your own client behaves.
 
 | | Typical BitTorrent client | Typical client with I2P turned on | **Torrente** |
 |---|---|---|---|
-| Your IP visible to peers and trackers | Yes | Depends on settings: "mixed" modes also use the normal internet | **Never**: only I2P addresses |
-| I2P-only mode | — | Usually optional | **Always; cannot be turned off** |
-| Kill switch if I2P drops | — | Usually not built in | **Built in, always on** |
-| Internet DNS lookups | Yes | Often (trackers, web seeds, update checks) | **Never** |
-| Non-`.i2p` trackers and peers | Used | Often used alongside I2P | **Ignored and refused** |
+| Where a torrent starts | Normal network | Depends on settings; "mixed" modes use both at once | **I2P** |
+| Your IP visible to peers and trackers | Always | Often, in mixed modes | **Only for torrents you move to the normal network**, after a warning, and then only the address of the route you chose |
+| Both networks in one torrent | — | Common in mixed modes | **Never**: one network per torrent, separate identities |
+| Kill switch | Rarely built in | Usually not built in | **One per network, always on** |
+| Runs after you close it | Often (tray, autostart) | Often | **Never** |
+| Encrypted connections on the normal network | Optional | Optional | **Preferred by default**, can be required |
 | Quarantine and malware checks | Rare | Rare | **Every download**: file types, ClamAV, optional hash lookups over Tor |
 | Update checks | Often automatic | Often automatic | **Manual only**, over Tor, signed |
-| Speed | Fast | Fast outside I2P, slower inside | Limited by I2P tunnels (see [Speed](#speed-what-to-expect)) |
-
-The trade-off: Torrente can only download from swarms that have I2P peers. A torrent that
-only exists on the normal internet will not download, and that is intended.
+| Speed | Fast | Fast outside I2P, slower inside | I2P speed on I2P; normal speed on the normal network (see [Speed](#speed-what-to-expect)) |
 
 ## Install
 
@@ -157,13 +174,13 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 |---|---|
 | macOS / Linux (Homebrew) | `brew install NUXX-G/torrente/torrente` |
 | Windows (Scoop) | `scoop bucket add torrente https://github.com/NUXX-G/scoop-torrente` then `scoop install torrente` |
-| Windows (winget) | `winget install Torrente.Torrente` (pending review in winget-pkgs; until then use Scoop or the install script) |
+| Windows (winget) | `winget install Torrente.Torrente` (pending review in winget-pkgs; until then use Scoop or the install script). winget installs the I2P router from its own official package, `PurpleI2P.i2pd`, which adds no autostart and no service |
 | Debian, Ubuntu | download `torrente_<version>_amd64.deb` (or `arm64`) from [Releases](https://github.com/NUXX-G/torrente/releases), then `sudo apt install ./torrente_*.deb` |
 | Fedora, openSUSE | download the `.rpm` from [Releases](https://github.com/NUXX-G/torrente/releases), then `sudo dnf install ./torrente-*.rpm` |
-| Arch Linux (AUR) | `torrente-bin`, coming soon (AUR registration is paused); until then use the install script |
+| Arch Linux (AUR) | `torrente-bin`, coming soon; until then use the install script |
 | Rust (cargo) | `cargo install --locked --git https://github.com/NUXX-G/torrente torrente` |
 
-> With `cargo install` you get only the `torrente` binary. You also need an I2P router:
+> With `cargo install` you get only the `torrente` binary. For I2P you also need a router:
 > install i2pd from your system's packages, or turn on SAM in Java I2P. The assistant
 > detects it on the first start.
 
@@ -204,21 +221,27 @@ certificate, so the system may warn you:
    download folder and tunnel profile.
 2. Wait for **`I2P: ready`** in the status bar. On the very first start the router needs a
    few minutes to join the network. Later starts are much faster.
-3. Press **`a`**, paste a magnet link (or the path of a `.torrent` file, or a `.torrent`
-   address on `.i2p`) and press **Enter**. That's it.
+3. Press **`a`** and paste a magnet link (or the path of a `.torrent` file, or a `.torrent`
+   address on `.i2p`), or just drop a `.torrent` file on the window. If it has several
+   files, choose the ones you want and press **Enter**.
+4. If nobody has it on I2P, Torrente asks after a minute whether to move it to the normal
+   network. Read what the route shows of you, and decide.
 
 From the command line:
 
 ```sh
-torrente daemon &                        # no interface: router and downloads in the background
+torrente daemon                          # no interface, in this terminal, until Ctrl+C or `torrente stop`
 torrente add "magnet:?xt=urn:btih:…"     # add to the running instance (interface or daemon)
-torrente list                            # what is downloading
-torrente status                          # router, kill switch and speeds
+torrente add --only 1,3 file.torrent     # only some of its files (`torrente files` lists them)
+torrente list                            # what is downloading, and on which network
+torrente net <torrent> clear             # move a torrent to the normal network (`i2p` to go back)
+torrente status                          # router, kill switches, normal network and speeds
 torrente doctor                          # diagnose problems, with a fix for each one
 ```
 
-Main keys: `↑/↓` select · `1`–`5` detail tabs · `p` pause · `d` remove · `s` sequential ·
-`F1`–`F6` (or `Alt+1`–`6`) screens · `t` tunnel profile · `?` help · `q` quit.
+Main keys: `↑/↓` select · `1`–`5` detail tabs · `p` pause · `d` remove · `n` network ·
+`s` sequential · `F1`–`F6` (or `Alt+1`–`6`) screens · `t` tunnel profile · `?` help ·
+`q` quit.
 
 ## How the privacy works
 
@@ -226,28 +249,69 @@ Main keys: `↑/↓` select · `1`–`5` detail tabs · `p` pause · `d` remove 
 flowchart LR
     subgraph PC["Your computer"]
         T["Torrente"] -- "SAM bridge (local only)" --> R["I2P router (i2pd)"]
+        T -. "only torrents you moved, only while they run" .-> C["Route you chose:<br/>direct / VPN, SOCKS5 proxy or Tor"]
     end
     R == "outbound tunnel: 3 encrypted hops" ==> N(("I2P network"))
-    N == "peer's inbound tunnel: 3 hops" ==> P["Peer or tracker<br/>(sees only an I2P address)"]
-    T -. "blocked: direct internet, DNS, IPv4/IPv6 peers" .-x X["Internet"]
+    N == "peer's inbound tunnel: 3 hops" ==> P["I2P peer or tracker<br/>(sees only an I2P address)"]
+    C == "encrypted BitTorrent (MSE)" ==> Q["Normal-network peer or tracker<br/>(sees the route's address)"]
 ```
 
+**On I2P** (every torrent, until you decide otherwise):
+
 - Torrente talks only to the I2P router on your own computer, through its SAM interface.
-  It never opens a connection to a peer, a tracker or a DNS server.
+  It opens no connection to a peer, a tracker or a DNS server.
 - The router wraps your traffic in layers of encryption and sends it through **tunnels**
   of other I2P routers. Each one knows only the previous and the next hop. The peer at the
   other end also hides behind its own tunnels.
 - Peers and trackers see an I2P **destination** (a long cryptographic address) instead of
   your IP. By default it is new on every start, so your sessions cannot be linked.
-- If the router or the session fails, the **kill switch** stops everything. There is no
-  path that falls back to a direct connection.
+- If the router or the session fails, the I2P **kill switch** stops all I2P traffic. A
+  torrent never falls back to the normal network on its own.
 - An automated **leak test** ([`scripts/leak-test.sh`](scripts/leak-test.sh), run in CI)
-  records every packet Torrente sends while it downloads, and fails if a single one goes
-  anywhere other than the router's SAM port.
+  records every packet Torrente sends while it downloads on I2P, and fails if a single one
+  goes anywhere other than the router's SAM port.
 
-The only connections outside I2P are the **optional** antimalware hash lookups and
+**Between the two networks:** a torrent uses one network at a time. Moving it closes all
+of its connections first. On the normal network it uses a different peer ID and tracker
+key, and it offers nothing that mentions I2P. From the normal network nobody can even tell
+whether you have a torrent open on I2P: a handshake for one fails exactly like one for a
+torrent you do not have.
+
+Outside BitTorrent, the only connections are the **optional** antimalware hash lookups and
 **manual** `torrente update`. Both are off until you use them, and both go through Tor by
 default.
+
+## The normal network
+
+For the torrents you move there, Torrente is as careful as the normal network allows:
+
+| Route (`[clearnet] route`) | Peers and trackers see | Incoming connections, DHT, UDP trackers | Speed |
+|---|---|---|---|
+| `direct` | your IP, or your VPN's if you use one | yes | full |
+| `direct` + `bind_address` (your VPN's address) | your VPN's IP; **if the VPN goes away, traffic stops** | yes | full |
+| `proxy` (SOCKS5, e.g. your VPN provider's) | the proxy's IP; names are resolved by the proxy | no (TCP only) | good |
+| `tor` | a Tor exit's IP | no (TCP only) | slow; some peers refuse Tor |
+
+Choose and change the route on the Settings screen (`F6`, keys `c` and `x`) or in the
+configuration file. On every route:
+
+- **Encrypted connections** (Message Stream Encryption, what common clients speak): whoever
+  watches your line sees neither the content nor the torrent of a connection. It is
+  obfuscation, not anonymity: the peer still sees the address. `encryption = "require"`
+  refuses peers that cannot encrypt (fewer peers); the default prefers encryption.
+- **Separate identity:** a random peer ID with no client name or version, a separate tracker
+  key and DHT node, all new on every start.
+- **No local network:** private, loopback and link-local addresses, and names such as
+  `localhost` or `nas.lan`, are refused for peers and trackers.
+- **Nothing opened for you:** no UPnP or NAT-PMP port mapping, no local peer discovery. The
+  listening port is random and exists only while a torrent uses the normal network.
+- **Kill switch:** with a bound address, a proxy or Tor, traffic stops while the route is
+  not working, and no name is looked up meanwhile.
+
+What the normal network cannot hide: with the direct route your provider sees that you use
+BitTorrent and, through the DHT and tracker requests, which torrents; with a direct route
+the tracker names are looked up with your system's DNS. Use a VPN, the proxy route or Tor
+if that matters to you.
 
 ## Security
 
@@ -275,17 +339,25 @@ crate). Network parsers have strict size limits and are fuzzed continuously. Dow
 file paths are sanitised so a torrent cannot write outside its folder. Peers that send
 bad data are banned.
 
+**Nothing left behind.** Closing the window, logging off or shutting down stops Torrente
+properly. If it is ever killed outright, the next start stops the router it had started,
+after checking that the process really is that router.
+
 ### Threat model (summary)
 
 **Torrente protects you from:**
-- peers, trackers and anyone watching a swarm learning your IP address;
-- your internet provider seeing *what* you download or *who* you exchange data with (it
-  can see that you use I2P);
-- accidental leaks: clearnet trackers, DNS lookups, IPv4/IPv6 peers, or a router failure
-  that would otherwise fall back to a direct connection;
+- peers, trackers and anyone watching a swarm learning your IP address, for every torrent
+  on I2P;
+- your internet provider seeing *what* you download on I2P or *who* you exchange data with
+  there (it can see that you use I2P);
+- linking your I2P activity to your IP through the normal network;
+- accidental leaks: a torrent moving to the normal network without your consent, a VPN or
+  proxy that drops, a router failure, ports left open after you close it;
 - running disguised malware by accident.
 
 **Torrente does not protect you from:**
+- the normal network's nature: for torrents you move there, peers see the address of the
+  route you chose (your own IP on the direct route without a VPN);
 - a compromised computer, or malware you choose to release from quarantine and open;
 - an adversary able to watch large parts of the I2P network or your own connection over
   time (timing and correlation attacks are a known limit of low-latency anonymity
@@ -297,24 +369,25 @@ bad data are banned.
 
 ## Speed: what to expect
 
-I2P adds latency: every piece travels through several encrypted hops on volunteer
-routers. Expect **tens to a few hundred KiB/s per torrent**, depending on how many I2P
-peers the swarm has and how healthy the tunnels are. That is much slower than a clearnet
-client, and it is the price of anonymity.
+**On I2P**, every piece travels through several encrypted hops on volunteer routers. Expect
+**tens to a few hundred KiB/s per torrent**, depending on how many I2P peers the swarm has
+and how healthy the tunnels are. That is the price of anonymity. To get more speed without
+losing privacy:
 
-Ways to get more speed without losing privacy:
-
-- **Keep Torrente running** (`torrente daemon`). A router that stays online builds better
+- **Keep Torrente running** while you download. A router that stays online builds better
   tunnels, and its network database is kept between runs, so later starts are quick.
 - **Share bandwidth with the I2P network.** The default is generous on purpose: routers that
   contribute get better tunnels.
 - **Seed.** I2P swarms are small, and every seeder makes them faster for everyone.
 - **Use a persistent identity** for long-term seeding (trackers and peers remember you;
   your sessions can then be linked to each other, but never to your IP).
-- **Forward the router's port** on your home router, if you can. That port belongs to i2pd,
-  not to Torrente.
+- **Forward the router's port** on your home router, if you can. That port belongs to i2pd.
 - The *Balanced* profile (2 hops) is a reasonable compromise. *Fast* (1 hop) is noticeably
   less anonymous. The Settings screen explains every trade-off.
+
+**On the normal network**, speed is that of any client with the direct or proxy route,
+and much lower through Tor. Accepting incoming connections (the default on the direct
+route) helps the most.
 
 ## Screenshots
 
@@ -329,25 +402,43 @@ Ways to get more speed without losing privacy:
 <details>
 <summary><b>Can I download any torrent?</b></summary>
 
-Only torrents with peers on I2P. A swarm that exists only on the normal internet has no one
-for Torrente to talk to, by design. Look for content on I2P trackers and `.i2p` sites (the
-search screen queries some of them), or share your own.
+Yes. Torrents with peers on I2P download there, privately. For the rest, Torrente offers
+the normal network after a minute without peers, and you decide, torrent by torrent, and
+over which route.
 </details>
 
 <details>
-<summary><b>Why I2P and not Tor?</b></summary>
+<summary><b>Will Torrente ever use the normal network without asking?</b></summary>
 
-Tor was not designed for BitTorrent, and the Tor Project asks people not to use it for file
-sharing because it overloads the network. I2P was built for peer-to-peer traffic and has its
-own BitTorrent ecosystem: trackers, a DHT and other clients. Torrente uses Tor only for the
-optional hash lookups and for updates, which are small HTTPS requests.
+No. A torrent moves only when you accept the offer, press `n`, or run `torrente net`.
+Torrents you move stay there (also after a restart) until you move them back. You can turn
+the offer off (`[clearnet] offer_after_secs = 0`, or `o` on the Settings screen).
+</details>
+
+<details>
+<summary><b>Why I2P first, and Tor only as a route?</b></summary>
+
+I2P was built for peer-to-peer traffic and has its own BitTorrent ecosystem: trackers, a DHT
+and other clients. Tor was not designed for BitTorrent, and the Tor Project asks people not
+to use it for file sharing because it overloads the network. So Tor is there for those who
+need it on the normal network, with its limits explained, and for the small optional
+requests (hash lookups, updates).
 </details>
 
 <details>
 <summary><b>Do I need to open ports?</b></summary>
 
-No. I2P works behind NAT and firewalls. Forwarding the I2P router's port (not Torrente's;
-Torrente opens no listening ports to the network) can improve speed.
+No. I2P works behind NAT and firewalls; forwarding the I2P router's port can improve its
+speed. On the normal network Torrente listens on a random port only while a torrent uses
+it, and never asks your router to open it.
+</details>
+
+<details>
+<summary><b>Does anything keep running after I close it?</b></summary>
+
+No. There is no service and no autostart. `torrente daemon` runs in the terminal you start
+it from, until Ctrl+C or `torrente stop`. Closing Torrente stops the router it started and
+closes every port.
 </details>
 
 <details>
@@ -361,8 +452,8 @@ SAM application bridge*). Then choose it in the assistant, or run
 <details>
 <summary><b>Is it really slow?</b></summary>
 
-Slower than a normal client, yes. See [Speed](#speed-what-to-expect) for honest numbers and
-tips. Seeding and leaving Torrente running help the most.
+On I2P, slower than a normal client, yes. See [Speed](#speed-what-to-expect) for honest
+numbers and tips. On the normal network, it is as fast as the route you chose.
 </details>
 
 <details>
@@ -379,7 +470,8 @@ encrypted, and the "don't keep history" option forgets finished torrents on exit
 <summary><b>Something does not work. What do I do?</b></summary>
 
 Run `torrente doctor`. It checks the configuration, folders, permissions, the router, the
-SAM bridge, ports, ClamAV and more, and prints a fix for every problem it finds.
+SAM bridge, the normal network's route, ports, ClamAV and more, and prints a fix for every
+problem it finds.
 </details>
 
 <details>
