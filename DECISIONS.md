@@ -461,3 +461,47 @@ each section.
   shortcuts anyway because some terminals keep F1/F11.
 - **Comparison table** describes typical setups rather than naming other programs, so it
   cannot misstate a specific project's current behaviour.
+
+## Two networks, one per torrent (0.2.0)
+
+- **I2P first, the normal network on request.** Many torrents have no peers on I2P, so a
+  client limited to it cannot download them. Every torrent starts on I2P; after
+  `clearnet.offer_after_secs` (60) without peers the interface offers, once, to move that
+  torrent. Nothing moves on its own: an automatic fallback would reveal the IP of someone
+  who expected I2P. The chosen network is saved with the torrent.
+- **One network per torrent, never both.** Using both at once lets peers present in both
+  swarms link an I2P destination to an IP. Moving a torrent closes all its connections;
+  peers from the other network are dropped. The normal network has its own peer ID, tracker
+  key, DHT node and listen port, all new on every start, and its extension handshake offers
+  only `ut_metadata` and `ut_pex`.
+- **Anti-probe.** Incoming encrypted handshakes on the normal network only recognise
+  torrents currently on it, and the hash agreed in MSE must match the BitTorrent handshake.
+  Otherwise anyone could test, from the normal network, whether a given IP has a torrent
+  open on I2P.
+- **Routes.** Direct (optionally bound to a VPN address: binding fails when the address
+  disappears, which is the kill switch), SOCKS5 proxy with remote name resolution, or Tor via
+  arti with isolated circuits. Proxy and Tor carry TCP only, so DHT, UDP trackers and
+  incoming connections are off there. Tor is offered but not the default: the Tor Project
+  asks people not to use it for BitTorrent, and many peers refuse Tor exits.
+  *Discarded:* requiring a VPN (unusable for many people), Tor by default (slow, harmful to
+  the Tor network).
+- **Message Stream Encryption** (RC4 + 768-bit DH, as other clients speak it), preferred by
+  default with a plain retry on a fresh connection, or required. It hides content and the
+  torrent from the line, not the address; documented as obfuscation. Implemented in
+  `torrente-bt/src/mse.rs` (num-bigint for the modular exponentiation), no new crypto
+  dependency.
+- **Discovery on the normal network.** HTTP(S) trackers (rustls with webpki roots), UDP
+  trackers (BEP 15), mainline DHT (`mainline` crate) and PEX. No UPnP, NAT-PMP or local
+  peer discovery: they announce the client to the local network or open router ports. Local
+  addresses and names (`localhost`, `*.lan`, `*.local`…) are refused for peers and trackers.
+- **Nothing runs while Torrente is closed.** The normal network is opened by a supervisor
+  only while a non-paused torrent uses it and closed 30 s after the last one stops (so a
+  pause/resume does not churn the port). SIGHUP, SIGTERM and the Windows console close,
+  logoff and shutdown events stop Torrente cleanly; a pid record lets the next start stop a
+  bundled i2pd left behind by a killed Torrente, only if its command line carries Torrente's
+  own `--datadir`.
+- **winget ships without i2pd.** Antivirus engines flag `i2pd.exe` (a network router) and the
+  archive carrying it, which blocks winget's installer scan. The winget package depends on
+  `PurpleI2P.i2pd` instead (official installer, no service, no autostart); Torrente finds it
+  in Program Files and its certificates in `%APPDATA%\i2pd`, and still starts it with its
+  own isolated data directory only while Torrente runs. Other archives keep i2pd bundled.
