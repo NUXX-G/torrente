@@ -12,7 +12,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::clear::is_public_ip;
+use crate::clear::{is_local_name, is_public_ip};
 use crate::tracker::{
     compact_v4, compact_v6, AnnounceRequest, AnnounceResponse, TrackerError, MAX_PEERS_PER_RESPONSE,
 };
@@ -89,6 +89,22 @@ impl ClearUdpTracker {
     }
 
     async fn resolve(&self, host: &str, port: u16) -> Result<SocketAddr, TrackerError> {
+        // No lookup while the kill switch holds: even a DNS query would leave outside the
+        // chosen route.
+        if !*self.online.borrow() {
+            return Err(TrackerError::Io(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "normal network route down (kill switch)",
+            )));
+        }
+        let literal = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<IpAddr>()
+            .ok();
+        if literal.is_none() && !self.allow_local && is_local_name(host) {
+            return Err(TrackerError::Failure("local host names are refused".into()));
+        }
         let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
             .await?
             .filter(|a| self.allow_local || is_public_ip(a.ip()))

@@ -74,6 +74,28 @@ impl Default for ClearOptions {
     }
 }
 
+/// Names that point into a local network rather than the internet: `localhost`, single
+/// labels (`router`) and the reserved local suffixes.
+pub fn is_local_name(host: &str) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() || !h.contains('.') {
+        return true;
+    }
+    const LOCAL: [&str; 8] = [
+        "localhost",
+        "local",
+        "lan",
+        "internal",
+        "intranet",
+        "home",
+        "corp",
+        "home.arpa",
+    ];
+    LOCAL
+        .iter()
+        .any(|s| h == *s || h.ends_with(&format!(".{s}")))
+}
+
 /// Whether `ip` is a public unicast address (what peers and trackers must have).
 pub fn is_public_ip(ip: IpAddr) -> bool {
     match canonical_ip(ip) {
@@ -201,6 +223,13 @@ impl ClearTransport {
             .ok();
         if let Some(ip) = literal {
             self.check_ip(ip)?;
+        }
+        if literal.is_none() && !self.allow_local && is_local_name(host) {
+            // Through a proxy or Tor the name is resolved elsewhere: local-looking names
+            // could still reach the proxy's own network.
+            return Err(refused(
+                "local host names are refused on the normal network",
+            ));
         }
         let fut = async {
             match &self.route {
@@ -544,6 +573,32 @@ mod tests {
         assert!(t.connect_tcp("tracker.i2p", 80).await.is_err());
         assert!(t.connect_tcp("192.168.0.1", 80).await.is_err());
         assert!(t.connect_host("example.com").await.is_err());
+        for name in [
+            "localhost",
+            "router",
+            "nas.lan",
+            "printer.local",
+            "x.home.arpa",
+        ] {
+            assert_eq!(
+                t.connect_tcp(name, 80).await.err().unwrap().kind(),
+                io::ErrorKind::PermissionDenied,
+                "{name}"
+            );
+        }
+        // Through a proxy the name is resolved there: refused all the same.
+        let p = ClearTransport::new(ClearOptions {
+            route: Route::Socks5 {
+                proxy: "127.0.0.1:1".into(),
+                auth: None,
+            },
+            ..ClearOptions::default()
+        })
+        .await
+        .unwrap();
+        assert!(p.connect_tcp("intranet.corp", 80).await.is_err());
+        assert!(!is_local_name("tracker.opentrackr.org"));
+        assert!(is_local_name("LOCALHOST."));
     }
 
     #[tokio::test]
