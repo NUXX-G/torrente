@@ -54,9 +54,27 @@ package-manifests`):
 |---|---|---|
 | Homebrew | repository `owner/homebrew-torrente` | copy `homebrew/Formula/torrente.rb`; users run `brew install owner/torrente/torrente` |
 | Scoop | repository `owner/scoop-torrente` | copy `scoop/bucket/torrente.json`; users run `scoop bucket add torrente https://github.com/owner/scoop-torrente` then `scoop install torrente` |
-| winget | fork of `microsoft/winget-pkgs` | copy `winget/manifests/...`, `winget validate`, open a pull request |
-| AUR | `ssh://aur@aur.archlinux.org/torrente-bin.git` | copy `aur/PKGBUILD` and `aur/.SRCINFO`, commit, push |
+| winget | fork of `microsoft/winget-pkgs` | copy `winget/manifests/...`, `winget validate`, `winget install --manifest`, open a pull request (see below) |
+| AUR (not published yet) | `ssh://aur@aur.archlinux.org/torrente-bin.git` | copy `aur/PKGBUILD` and `aur/.SRCINFO`, commit, push |
 | .deb / .rpm | the release itself | attached by the workflow |
+
+### winget
+
+winget gets `torrente-X.Y.Z-x86_64-windows-winget.zip`, which has no `i2pd.exe`:
+antivirus engines in winget's installer scan flag the I2P router and any archive carrying
+it. The manifest declares `PurpleI2P.i2pd` as a dependency (official installer, no service,
+no autostart), which Torrente finds in Program Files. Test before opening the pull request:
+
+```powershell
+winget settings --enable LocalManifestFiles     # once, in an administrator terminal
+winget validate --manifest <folder>
+winget install --manifest <folder>              # installs PurpleI2P.i2pd too
+torrente doctor
+winget uninstall Torrente.Torrente
+```
+
+If the scan flags `torrente.exe` itself, report a false positive to the engine that flagged
+it and say so in the pull request.
 
 ## Release key
 
