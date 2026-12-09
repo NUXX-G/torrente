@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
-use torrente_core::api::{clean, AddRequest, AddSource, Api, State, TorrentInfo};
+use torrente_core::api::{
+    clean, AddRequest, AddSource, Api, ClearnetStatus, Net, State, TorrentInfo,
+};
 use torrente_core::{Config, Paths};
 
 use crate::{ApikeyCmd, Command, QuarantineCmd, RemoteCmd, RssCmd, ScanCmd, ScheduleCmd};
@@ -57,6 +59,85 @@ fn resolve(list: &[TorrentInfo], target: &str) -> Result<Vec<String>> {
     }
 }
 
+/// "1,3-5" → [0, 2, 3, 4] (numbers start at 1, as `torrente files` shows them).
+fn parse_list(s: &str) -> Result<Vec<usize>> {
+    let mut out = Vec::new();
+    for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (a, b) = part.split_once('-').unwrap_or((part, part));
+        let a: usize = a
+            .trim()
+            .parse()
+            .map_err(|_| anyhow!("bad file number {part:?}"))?;
+        let b: usize = b
+            .trim()
+            .parse()
+            .map_err(|_| anyhow!("bad file number {part:?}"))?;
+        if a == 0 || b < a || b - a > 100_000 {
+            bail!("bad file range {part:?} (files are numbered from 1)");
+        }
+        out.extend(a - 1..b);
+    }
+    if out.is_empty() {
+        bail!("--only needs at least one file number");
+    }
+    Ok(out)
+}
+
+/// Waits for the list of files (magnets fetch it first) and starts the chosen ones.
+async fn choose(api: &dyn Api, id: &str, only: &[usize]) -> Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+    let files = loop {
+        let d = api.detail(id).await?;
+        if !d.files.is_empty() {
+            break d.files;
+        }
+        if std::time::Instant::now() > deadline {
+            bail!("the list of files did not arrive; choose them later in the interface");
+        }
+        eprintln!("waiting for the list of files…");
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    };
+    if let Some(bad) = only.iter().find(|&&i| i >= files.len()) {
+        bail!(
+            "file {} does not exist (the torrent has {}); it waits for the choice",
+            bad + 1,
+            files.len()
+        );
+    }
+    let wanted: Vec<bool> = (0..files.len()).map(|i| only.contains(&i)).collect();
+    api.choose_files(id, wanted).await?;
+    for &i in only {
+        println!("  {}  {}", i + 1, files[i].path.display());
+    }
+    Ok(())
+}
+
+/// What the normal network's route shows of the user.
+fn route_note(c: &ClearnetStatus) -> String {
+    match c.route.as_str() {
+        "proxy" => format!(
+            "Route: proxy {} (peers see the proxy's address).",
+            c.proxy.as_deref().unwrap_or("?")
+        ),
+        "tor" => "Route: Tor (your IP stays hidden; slow, no incoming connections).".into(),
+        _ => match &c.bind_address {
+            Some(b) => format!("Route: direct, only through {b} (traffic stops if it goes away)."),
+            None => "Route: direct. Peers and trackers see your real IP: use a VPN, or set \
+                     [clearnet] route = \"proxy\" or \"tor\"."
+                .into(),
+        },
+    }
+}
+
+/// "2 min" style for the time without peers.
+fn mins(secs: u64) -> String {
+    if secs < 120 {
+        format!("{secs} s")
+    } else {
+        format!("{} min", secs / 60)
+    }
+}
+
 pub async fn command(api: &dyn Api, cmd: &Command) -> Result<()> {
     match cmd {
         Command::Add {
@@ -64,7 +145,13 @@ pub async fn command(api: &dyn Api, cmd: &Command) -> Result<()> {
             dir,
             paused,
             sequential,
+            clear,
+            only,
         } => {
+            let only = only.as_deref().map(parse_list).transpose()?;
+            if only.is_some() && sources.len() > 1 {
+                bail!("--only applies to one torrent at a time");
+            }
             for s in sources {
                 let source = if s.starts_with("magnet:") {
                     AddSource::Magnet(s.clone())
@@ -83,11 +170,59 @@ pub async fn command(api: &dyn Api, cmd: &Command) -> Result<()> {
                             .map(|d| std::path::absolute(d).unwrap_or(d.clone())),
                         paused: *paused,
                         sequential: sequential.then_some(true),
-                        choose_files: false,
-                        network: Default::default(),
+                        choose_files: only.is_some(),
+                        network: if *clear { Net::Clear } else { Net::I2p },
                     })
                     .await?;
                 println!("added {id}");
+                if let Some(only) = &only {
+                    choose(api, &id, only).await?;
+                }
+            }
+        }
+        Command::Files { target } => {
+            let list = api.list().await?;
+            let ids = resolve(&list, target)?;
+            if ids.len() > 1 {
+                bail!("one torrent at a time");
+            }
+            let d = api.detail(&ids[0]).await?;
+            if d.files.is_empty() {
+                println!("The list of files is not known yet (fetching the metadata).");
+            }
+            for (i, f) in d.files.iter().enumerate() {
+                println!(
+                    "{:>4}  {:>10}  {:<6} {}",
+                    i + 1,
+                    human(f.size),
+                    format!("{:?}", f.priority).to_lowercase(),
+                    f.path.display()
+                );
+            }
+            if d.info.awaiting_files {
+                println!(
+                    "\nThis torrent waits for the choice of its files: choose them in the \
+                     interface (Enter on it), or `torrente resume` to download everything."
+                );
+            }
+        }
+        Command::Net { target, network } => {
+            let net: Net = network.parse().map_err(|e: String| anyhow!(e))?;
+            let list = api.list().await?;
+            for id in resolve(&list, target)? {
+                api.set_network(&id, net).await?;
+                println!(
+                    "{} now on {}",
+                    &id[..8],
+                    match net {
+                        Net::I2p => "I2P",
+                        Net::Clear => "the normal network",
+                    }
+                );
+            }
+            if net == Net::Clear {
+                let c = api.status().await?.clearnet;
+                println!("{}", route_note(&c));
             }
         }
         Command::List { json } => {
@@ -98,14 +233,20 @@ pub async fn command(api: &dyn Api, cmd: &Command) -> Result<()> {
                 println!("No torrents.");
             } else {
                 println!(
-                    "{:<10} {:<12} {:>7} {:>10} {:>12} {:>12} {:>6}  NAME",
-                    "ID", "STATE", "DONE", "SIZE", "DOWN", "UP", "PEERS"
+                    "{:<10} {:<12} {:>7} {:>10} {:>12} {:>12} {:>6} {:<6}  NAME",
+                    "ID", "STATE", "DONE", "SIZE", "DOWN", "UP", "PEERS", "NET"
                 );
+                let offer = api
+                    .status()
+                    .await
+                    .map_or(60, |s| s.clearnet.offer_after_secs);
+                let mut lonely = Vec::new();
                 for t in list {
                     println!(
-                        "{:<10} {:<12} {:>6.1}% {:>10} {:>12} {:>12} {:>6}  {}",
+                        "{:<10} {:<12} {:>6.1}% {:>10} {:>12} {:>12} {:>6} {:<6}  {}",
                         &t.id[..8],
                         match t.state {
+                            _ if t.awaiting_files => "choose files".to_owned(),
                             State::FetchingMetadata => "metadata".to_owned(),
                             s => format!("{s:?}").to_lowercase(),
                         },
@@ -114,7 +255,26 @@ pub async fn command(api: &dyn Api, cmd: &Command) -> Result<()> {
                         rate(t.down_rate),
                         rate(t.up_rate),
                         t.peers,
+                        match t.network {
+                            Net::I2p => "i2p",
+                            Net::Clear => "clear",
+                        },
                         t.name
+                    );
+                    if t.network == Net::I2p
+                        && offer > 0
+                        && t.no_peers_secs.is_some_and(|s| s >= offer)
+                    {
+                        lonely.push((t.id.clone(), t.no_peers_secs.unwrap_or(0)));
+                    }
+                }
+                for (id, secs) in lonely {
+                    println!(
+                        "\nNobody found on I2P for {} for {}. I2P is small: `torrente net {} clear` \
+                         moves it to the normal network.",
+                        &id[..8],
+                        mins(secs),
+                        &id[..8]
                     );
                 }
             }
@@ -172,6 +332,28 @@ pub async fn command(api: &dyn Api, cmd: &Command) -> Result<()> {
                     s.tunnel_profile, s.hops.0, s.hops.1
                 );
                 println!("Identity       {}", s.identity);
+                let c = &s.clearnet;
+                let route = match (c.route.as_str(), &c.bind_address) {
+                    ("direct", Some(b)) => format!("direct via {b}"),
+                    ("direct", None) => "direct, IP visible".to_owned(),
+                    (r, _) => r.to_owned(),
+                };
+                println!(
+                    "Normal network {}",
+                    if !c.active {
+                        format!("closed ({route}; {} torrents use it)", c.torrents)
+                    } else if !c.online {
+                        format!("BLOCKING its traffic ({route}: route down)")
+                    } else {
+                        match c.listen_port {
+                            Some(p) => format!("open ({route}, port {p})"),
+                            None => format!("open ({route}, no incoming connections)"),
+                        }
+                    }
+                );
+                if let Some(e) = &c.error {
+                    println!("               {e}");
+                }
                 if let Some(a) = &s.address {
                     println!("Address        {a}");
                 }
@@ -875,6 +1057,17 @@ pub async fn update(
 mod tests {
     use super::*;
     use torrente_core::api::State;
+
+    #[test]
+    fn file_lists() {
+        assert_eq!(parse_list("1,3-5").unwrap(), vec![0, 2, 3, 4]);
+        assert_eq!(parse_list(" 2 ").unwrap(), vec![1]);
+        assert!(parse_list("0").is_err());
+        assert!(parse_list("4-2").is_err());
+        assert!(parse_list("").is_err());
+        assert!(parse_list("a").is_err());
+        assert!("clear".parse::<Net>().is_ok() && "tor".parse::<Net>().is_err());
+    }
 
     #[test]
     fn schedule_days() {

@@ -31,9 +31,10 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// Run without interface (keeps the router and downloads going).
+    /// Run without interface, in this terminal, until Ctrl+C or `torrente stop`.
     Daemon,
-    /// Add magnet links, .torrent files or .torrent addresses on .i2p.
+    /// Add magnet links, .torrent files or .torrent addresses on .i2p. Torrents start on
+    /// I2P unless --clear is given.
     Add {
         #[arg(required = true)]
         sources: Vec<String>,
@@ -43,6 +44,13 @@ pub enum Command {
         /// Add paused.
         #[arg(long)]
         paused: bool,
+        /// Start on the normal network instead of I2P (peers and trackers see your IP, or
+        /// your proxy's, or a Tor exit's: see [clearnet] in the configuration).
+        #[arg(long)]
+        clear: bool,
+        /// Download only these files (numbers as in `torrente files`, e.g. 1,3-5).
+        #[arg(long, value_name = "LIST")]
+        only: Option<String>,
         /// Download pieces in order (to play while downloading).
         #[arg(long)]
         sequential: bool,
@@ -56,6 +64,10 @@ pub enum Command {
     Pause { targets: Vec<String> },
     /// Resume torrents (id, id prefix, part of the name, or "all").
     Resume { targets: Vec<String> },
+    /// The files of a torrent, numbered.
+    Files { target: String },
+    /// Move a torrent to a network: i2p, or clear (the normal network).
+    Net { target: String, network: String },
     /// Remove a torrent from the list.
     Remove {
         target: String,
@@ -440,7 +452,10 @@ async fn run(cli: Cli) -> Result<()> {
             let (paths, cfg) = load()?;
             init_logs(&paths, &cfg);
             let (svc, server) = start_service(&cli, &paths, &cfg).await?;
-            eprintln!("Torrente is running in the background. Stop it with Ctrl+C.");
+            eprintln!(
+                "Torrente is running in this terminal. Stop it with Ctrl+C or `torrente stop`: \
+                 nothing keeps running after that."
+            );
             tokio::select! {
                 _ = wait_for_signal() => {}
                 _ = service::stopped(&svc) => {}
