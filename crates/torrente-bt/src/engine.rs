@@ -524,22 +524,36 @@ impl Engine {
                             let _permit = permit;
                             let _guard = Defer(Some(release));
                             let hs = tokio::time::timeout(INCOMING_HANDSHAKE_TIMEOUT, async {
+                                let mut agreed = None;
                                 if net == Network::Clear {
-                                    // Encrypted (MSE) or plain, as the policy allows.
+                                    // Encrypted (MSE) or plain, as the policy allows. Only
+                                    // torrents on the normal network are known here: a torrent
+                                    // on I2P must not be detectable from the normal network.
                                     let mut first = [0u8; 20];
                                     stream.read_exact(&mut first).await?;
                                     let known = |r: &[u8; 20]| {
                                         torrents
                                             .read()
                                             .expect("torrents lock")
-                                            .keys()
-                                            .find(|h| &crate::mse::req2_hash(h) == r)
-                                            .copied()
+                                            .iter()
+                                            .filter(|(_, h)| {
+                                                h.snapshot.borrow().network == Network::Clear
+                                            })
+                                            .map(|(k, _)| *k)
+                                            .find(|k| &crate::mse::req2_hash(k) == r)
                                     };
-                                    stream =
+                                    let (s, a) =
                                         crate::mse::accept(stream, first, known, policy).await?;
+                                    stream = s;
+                                    agreed = a;
                                 }
                                 let hs = wire::read_handshake(&mut stream).await?;
+                                if agreed.is_some_and(|a| a != hs.info_hash) {
+                                    return Err(std::io::Error::new(
+                                        std::io::ErrorKind::InvalidData,
+                                        "handshake for another torrent",
+                                    ));
+                                }
                                 Ok::<_, std::io::Error>((stream, hs))
                             })
                             .await;

@@ -333,3 +333,50 @@ async fn encryption_required_refuses_plain_peers() {
         files[0].1
     );
 }
+
+/// From the normal network nobody can tell whether a torrent is open on I2P: an encrypted
+/// handshake for it fails exactly like one for an unknown torrent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn i2p_torrents_cannot_be_probed_from_the_normal_network() {
+    let i2p = MemoryNetwork::new();
+    let files = vec![("p.bin", data(40_000, 6))];
+    let meta = Arc::new(Metainfo::from_bytes(&make_torrent(&files, 16 * 1024, None)).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    write_files(dir.path(), &files);
+    let t = clear().await;
+    let port = t.listen_port().unwrap();
+    let engine = Engine::new(i2p.node(8), settings());
+    engine.set_clear_transport(Some(t));
+    let id = engine
+        .add(
+            Source::Metainfo(meta.clone()),
+            AddOptions::new(dir.path().into()),
+        )
+        .unwrap();
+    wait_for(&engine, |s| s.state == TorrentState::Seeding, 20).await;
+
+    let probe = |hash| async move {
+        let s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            torrente_bt::mse::initiate(Box::new(s), &hash, torrente_bt::mse::Policy::Require),
+        )
+        .await
+        .map(|r| r.is_ok())
+        .unwrap_or(false)
+    };
+    assert!(
+        !probe(meta.info_hash).await,
+        "a torrent on I2P is invisible"
+    );
+    assert!(!probe(torrente_bt::InfoHash([3; 20])).await);
+
+    engine.set_network(id, Network::Clear).await.unwrap();
+    wait_for(&engine, |s| s.network == Network::Clear, 5).await;
+    assert!(
+        probe(meta.info_hash).await,
+        "answers once on the normal network"
+    );
+}

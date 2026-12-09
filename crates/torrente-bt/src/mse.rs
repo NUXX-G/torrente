@@ -209,18 +209,19 @@ pub async fn initiate(
 /// Answers an incoming connection on the normal network. `first` holds the bytes already
 /// read (at least the first 20, to tell plain BitTorrent from MSE); `known` finds the
 /// torrent whose `SHA1("req2" + info-hash)` the peer sent. Returns the stream, positioned
-/// at the BitTorrent handshake.
+/// at the BitTorrent handshake, and the torrent agreed on (`None` for plain BitTorrent),
+/// which that handshake must name.
 pub async fn accept(
     mut s: BoxStream,
     first: [u8; 20],
     known: impl Fn(&[u8; 20]) -> Option<InfoHash>,
     policy: Policy,
-) -> io::Result<BoxStream> {
+) -> io::Result<(BoxStream, Option<InfoHash>)> {
     if &first == PLAIN_HEADER {
         if policy == Policy::Require {
             return Err(bad("plain connections are refused"));
         }
-        return Ok(Box::new(Encrypted::new(s, None, first.to_vec())));
+        return Ok((Box::new(Encrypted::new(s, None, first.to_vec())), None));
     }
     let mut ya = [0u8; KEY_LEN];
     ya[..20].copy_from_slice(&first);
@@ -283,7 +284,7 @@ pub async fn accept(
     s.write_all(&answer).await?;
     s.flush().await?;
     let keys = (select == CRYPTO_RC4).then_some((enc, dec));
-    Ok(Box::new(Encrypted::new(s, keys, ia)))
+    Ok((Box::new(Encrypted::new(s, keys, ia)), Some(info_hash)))
 }
 
 /// SHA1("req2" + info-hash): what an incoming MSE handshake carries to name its torrent.
@@ -440,7 +441,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let f = first20(&mut b).await;
             let known = |r: &[u8; 20]| [hash, other].into_iter().find(|h| &req2_hash(h) == r);
-            let mut s = accept(b, f, known, b_policy).await?;
+            let mut s = accept(b, f, known, b_policy).await?.0;
             let mut got = [0u8; 5];
             s.read_exact(&mut got).await?;
             assert_eq!(&got, b"hello");
@@ -514,7 +515,8 @@ mod tests {
                 Policy::Prefer,
             )
             .await
-            .unwrap();
+            .unwrap()
+            .0;
             let mut got = [0u8; 68];
             s.read_exact(&mut got).await.unwrap();
             got
@@ -539,7 +541,7 @@ mod tests {
         a.write_all(PLAIN_HEADER).await.unwrap();
         a.write_all(&[1, 2, 3]).await.unwrap();
         let f = first20(&mut b).await;
-        let mut s = accept(b, f, |_| None, Policy::Prefer).await.unwrap();
+        let mut s = accept(b, f, |_| None, Policy::Prefer).await.unwrap().0;
         let mut got = [0u8; 23];
         s.read_exact(&mut got).await.unwrap();
         assert_eq!(&got[..20], PLAIN_HEADER);
