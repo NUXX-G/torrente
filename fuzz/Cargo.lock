@@ -1068,7 +1068,7 @@ dependencies = [
 
 [[package]]
 name = "torrente-bt"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1106,7 +1106,7 @@ dependencies = [
 
 [[package]]
 name = "torrente-http"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "thiserror",
@@ -1116,7 +1116,7 @@ dependencies = [
 
 [[package]]
 name = "torrente-sam"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "data-encoding",
  "rand",
