@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-10
+
+### Changed
+- winget installs Torrente only, with no dependency on i2pd: Windows Security blocks the
+  i2pd installer as a potentially unwanted app, which made the whole installation fail. The
+  installation notes, the first-start assistant and `torrente doctor` explain how to add
+  i2pd (`winget install PurpleI2P.i2pd`) and how to allow it.
+- Without a router, the assistant and `torrente doctor` say that torrents can still be
+  moved to the normal network.
+
 ## [0.2.0] - 2026-12-09
 
 ### Added
@@ -73,6 +83,7 @@ First public release.
 - Leak test proving that no packet leaves outside the router's SAM bridge; fuzzing of every
   network parser.
 
-[Unreleased]: https://github.com/NUXX-G/torrente/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/NUXX-G/torrente/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/NUXX-G/torrente/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/NUXX-G/torrente/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/NUXX-G/torrente/releases/tag/v0.1.0

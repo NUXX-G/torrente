@@ -500,8 +500,12 @@ each section.
   logoff and shutdown events stop Torrente cleanly; a pid record lets the next start stop a
   bundled i2pd left behind by a killed Torrente, only if its command line carries Torrente's
   own `--datadir`.
-- **winget ships without i2pd.** Antivirus engines flag `i2pd.exe` (a network router) and the
-  archive carrying it, which blocks winget's installer scan. The winget package depends on
-  `PurpleI2P.i2pd` instead (official installer, no service, no autostart); Torrente finds it
-  in Program Files and its certificates in `%APPDATA%\i2pd`, and still starts it with its
-  own isolated data directory only while Torrente runs. Other archives keep i2pd bundled.
+- **winget ships without i2pd, and without depending on it.** Antivirus engines flag
+  `i2pd.exe` (a network router) and the archive carrying it, which blocks winget's installer
+  scan. A dependency on `PurpleI2P.i2pd` was tried in 0.2.0 and dropped in 0.2.1: Windows
+  Security blocks that installer as a potentially unwanted app, which failed the whole
+  `winget install`. The package installs Torrente only; its installation notes, the
+  assistant and `doctor` explain how to add i2pd and allow it. Torrente finds an i2pd from
+  the official installer in Program Files and its certificates in `%APPDATA%\i2pd`, and
+  still starts it with its own data directory only while Torrente runs. Other archives keep
+  i2pd bundled.

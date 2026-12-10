@@ -177,7 +177,7 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 |---|---|
 | macOS / Linux (Homebrew) | `brew install NUXX-G/torrente/torrente` |
 | Windows (Scoop) | `scoop bucket add torrente https://github.com/NUXX-G/scoop-torrente` y después `scoop install torrente` |
-| Windows (winget) | `winget install Torrente.Torrente` (en revisión en winget-pkgs; mientras tanto, usa Scoop o el script de instalación). winget instala el router I2P desde su propio paquete oficial, `PurpleI2P.i2pd`, que no añade arranque automático ni servicios |
+| Windows (winget) | `winget install Torrente.Torrente` (en revisión en winget-pkgs; mientras tanto, usa Scoop o el script de instalación). Instala solo Torrente: para I2P añade el router con `winget install PurpleI2P.i2pd` (lee la nota sobre antivirus más abajo) |
 | Debian, Ubuntu | descarga `torrente_<versión>_amd64.deb` (o `arm64`) de [Releases](https://github.com/NUXX-G/torrente/releases) y ejecuta `sudo apt install ./torrente_*.deb` |
 | Fedora, openSUSE | descarga el `.rpm` de [Releases](https://github.com/NUXX-G/torrente/releases) y ejecuta `sudo dnf install ./torrente-*.rpm` |
 | Rust (cargo) | `cargo install --locked --git https://github.com/NUXX-G/torrente torrente` |
@@ -212,9 +212,11 @@ Microsoft ni de Apple, así que el sistema puede avisarte:
   el script de instalación y Homebrew lo evitan. Si descargaste un archivo con el
   navegador, verifícalo y ejecuta `xattr -d com.apple.quarantine torrente i2pd` en la
   carpeta extraída (o usa *Ajustes del Sistema → Privacidad y seguridad → Abrir igualmente*).
-- Algunos antivirus marcan **`i2pd.exe`** como "programa potencialmente no deseado" porque
-  es un router de red. Torrente incluye la versión oficial de i2pd, verificada con su
-  SHA-512 publicado.
+- Algunos antivirus, entre ellos Seguridad de Windows, marcan **i2pd** como "programa
+  potencialmente no deseado" porque es un router de red. Torrente incluye la versión oficial
+  de i2pd, verificada con su SHA-512 publicado. Si confías en él, permítelo en *Seguridad de
+  Windows → Protección antivirus y contra amenazas → Historial de protección*. Sin router,
+  I2P queda detenido, pero puedes pasar torrents a la red normal.
 
 ## Inicio rápido
 

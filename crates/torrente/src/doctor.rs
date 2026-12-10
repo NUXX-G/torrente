@@ -230,8 +230,9 @@ pub async fn run(paths: &Paths, loaded: Result<Config, String>, sam: Option<Sock
             Err(e) => r.fail(
                 format!("bundled i2pd: {e}"),
                 format!(
-                    "put the i2pd executable next to torrente, set router.binary in config.toml, \
-                     or install i2pd from your package manager / https://i2pd.website{}",
+                    "{}\nWithout a router I2P stays stopped; torrents can still be moved to the \
+                     normal network.{}",
+                    install_hint(),
                     if other_router {
                         ".\nA router with SAM already runs on port 7656: `torrente setup` can use it."
                     } else {
@@ -367,6 +368,19 @@ pub async fn run(paths: &Paths, loaded: Result<Config, String>, sam: Option<Sock
         (f, w) => println!("{f} problem(s) and {w} warning(s): see the → lines for what to do."),
     }
     r.fails == 0
+}
+
+/// How to get i2pd on this system.
+fn install_hint() -> &'static str {
+    if cfg!(windows) {
+        "install i2pd: `winget install PurpleI2P.i2pd` (or put i2pd.exe next to torrente.exe).\n\
+         Windows Security may block it as a potentially unwanted app because it is a network \
+         router: if you trust it, allow it in Windows Security > Virus & threat protection > \
+         Protection history, then install again"
+    } else {
+        "put the i2pd executable next to torrente, set router.binary in config.toml, or install \
+         i2pd from your package manager / https://i2pd.website"
+    }
 }
 
 /// Checks of the normal network's route. Only local probes: a proxy elsewhere is not

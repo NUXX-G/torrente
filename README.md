@@ -174,7 +174,7 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 |---|---|
 | macOS / Linux (Homebrew) | `brew install NUXX-G/torrente/torrente` |
 | Windows (Scoop) | `scoop bucket add torrente https://github.com/NUXX-G/scoop-torrente` then `scoop install torrente` |
-| Windows (winget) | `winget install Torrente.Torrente` (pending review in winget-pkgs; until then use Scoop or the install script). winget installs the I2P router from its own official package, `PurpleI2P.i2pd`, which adds no autostart and no service |
+| Windows (winget) | `winget install Torrente.Torrente` (pending review in winget-pkgs; until then use Scoop or the install script). It installs Torrente only: for I2P add the router with `winget install PurpleI2P.i2pd` (see the antivirus note below) |
 | Debian, Ubuntu | download `torrente_<version>_amd64.deb` (or `arm64`) from [Releases](https://github.com/NUXX-G/torrente/releases), then `sudo apt install ./torrente_*.deb` |
 | Fedora, openSUSE | download the `.rpm` from [Releases](https://github.com/NUXX-G/torrente/releases), then `sudo dnf install ./torrente-*.rpm` |
 | Rust (cargo) | `cargo install --locked --git https://github.com/NUXX-G/torrente torrente` |
@@ -209,9 +209,11 @@ certificate, so the system may warn you:
   install script and Homebrew avoid it. For an archive downloaded with a browser, verify it,
   then run `xattr -d com.apple.quarantine torrente i2pd` in the extracted folder (or use
   *System Settings → Privacy & Security → Open Anyway*).
-- Some antivirus products flag **`i2pd.exe`** as a "potentially unwanted program" because
-  it is a network router. Torrente ships the official i2pd build, verified against its
-  published SHA-512.
+- Some antivirus products, Windows Security among them, flag **i2pd** as a "potentially
+  unwanted program" because it is a network router. Torrente ships the official i2pd build,
+  verified against its published SHA-512. If you trust it, allow it in *Windows Security →
+  Virus & threat protection → Protection history*. Without a router, I2P stays stopped, but
+  torrents can still be moved to the normal network.
 
 ## Quick start
 

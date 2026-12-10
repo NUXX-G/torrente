@@ -24,7 +24,7 @@ mod orphan;
 /// Errors from the router manager.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("i2pd executable not found (looked next to torrente, in {0} and in PATH)")]
+    #[error("i2pd executable not found (looked next to torrente, in {0}, in the i2pd install folder and in PATH)")]
     NotFound(String),
     #[error("could not start i2pd: {0}")]
     Spawn(std::io::Error),

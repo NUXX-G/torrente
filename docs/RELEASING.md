@@ -62,13 +62,14 @@ package-manifests`):
 
 winget gets `torrente-X.Y.Z-x86_64-windows-winget.zip`, which has no `i2pd.exe`:
 antivirus engines in winget's installer scan flag the I2P router and any archive carrying
-it. The manifest declares `PurpleI2P.i2pd` as a dependency (official installer, no service,
-no autostart), which Torrente finds in Program Files. Test before opening the pull request:
+it. The manifest has no dependency on `PurpleI2P.i2pd` (Windows Security blocks its
+installer as a potentially unwanted app, which would fail the whole installation); its
+installation notes explain how to add it. Test before opening the pull request:
 
 ```powershell
 winget settings --enable LocalManifestFiles     # once, in an administrator terminal
 winget validate --manifest <folder>
-winget install --manifest <folder>              # installs PurpleI2P.i2pd too
+winget install --manifest <folder>
 torrente doctor
 winget uninstall Torrente.Torrente
 ```

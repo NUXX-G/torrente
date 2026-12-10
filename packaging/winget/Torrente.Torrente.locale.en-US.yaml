@@ -15,7 +15,13 @@ Description: |-
   there, Torrente offers to move that torrent to the normal network, over the route you
   choose (direct, a SOCKS5 proxy or Tor) and with encrypted connections. It never does so
   without asking. Includes a kill switch for each network, quarantine with antimalware
-  checks, and nothing that keeps running once it is closed. Uses the i2pd router.
+  checks, and nothing that keeps running once it is closed. Uses the i2pd router for I2P.
+InstallationNotes: |-
+  For the I2P network, Torrente needs the i2pd router: winget install PurpleI2P.i2pd
+  Windows Security may block i2pd as a potentially unwanted app because it is a network
+  router. If you trust it, allow it in Windows Security > Virus & threat protection >
+  Protection history, then install it again. Without it, torrents can still be moved to the
+  normal network.
 Moniker: torrente
 Tags:
   - bittorrent
